@@ -1,0 +1,11 @@
+node_modules
+dist
+coverage
+.DS_Store
+npm-debug.log
+*.tsbuildinfo
+
+# Secrets: never commit real env files (keep only the example)
+.env
+.env.*
+!.env.example

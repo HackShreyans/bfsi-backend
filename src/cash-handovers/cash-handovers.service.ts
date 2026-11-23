@@ -1,0 +1,166 @@
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { PrismaService } from '../shared/prisma.service';
+
+@Injectable()
+export class CashHandoversService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  private money(value: number) {
+    return Number(value || 0).toFixed(2);
+  }
+
+  private dayRange(input: string) {
+    const start = new Date(input);
+    start.setHours(0, 0, 0, 0);
+    const end = new Date(start);
+    end.setHours(23, 59, 59, 999);
+    return { start, end };
+  }
+
+  private include = {
+    agent: { include: { user: true, market: true } },
+    manager: { include: { user: true } },
+    market: true,
+    agentUser: true,
+    verifiedBy: true,
+  };
+
+  private async ensureDayNotFinalized(managerId: number, handoverDate: string | Date, marketId?: number | null) {
+    const { start, end } = this.dayRange(new Date(handoverDate).toISOString());
+    const close = await this.prisma.dayClose.findFirst({
+      where: {
+        managerId,
+        OR: marketId ? [{ marketId }, { marketId: null }] : [{ marketId: null }],
+        closeDate: { gte: start, lte: end },
+        status: { in: ['SUBMITTED', 'APPROVED'] },
+      },
+    });
+    if (close) throw new BadRequestException('Final day close is already submitted. Cash handover is locked; use an admin-approved correction request.');
+  }
+
+  async list(query: { managerId?: string; agentId?: string; startDate?: string; endDate?: string }, user: any) {
+    const where: Prisma.AgentCashHandoverWhereInput = {};
+    if (query.managerId) where.managerId = Number(query.managerId);
+    if (query.agentId) where.agentId = Number(query.agentId);
+    if (query.startDate || query.endDate) {
+      const endDate = query.endDate ? new Date(query.endDate) : undefined;
+      endDate?.setHours(23, 59, 59, 999);
+      where.handoverDate = {
+        ...(query.startDate ? { gte: new Date(query.startDate) } : {}),
+        ...(endDate ? { lte: endDate } : {}),
+      };
+    }
+
+    const role = user.role?.name || user.role;
+    if (role === 'AGENT') {
+      const agent = await this.prisma.agent.findFirst({ where: { userId: user.id, isActive: true } });
+      if (!agent) return [];
+      where.agentId = agent.id;
+      where.managerId = agent.managerId;
+    } else if (role === 'MANAGER') {
+      const manager = await this.prisma.manager.findUnique({ where: { userId: user.id }, select: { id: true } });
+      if (!manager) return [];
+      // Never trust managerId/agentId query parameters to define a manager's
+      // visibility. The authenticated manager is the source of truth.
+      where.managerId = manager.id;
+      if (query.agentId) {
+        const ownedAgent = await this.prisma.agent.findFirst({
+          where: { id: Number(query.agentId), managerId: manager.id },
+          select: { id: true },
+        });
+        where.agentId = ownedAgent?.id ?? -1;
+      }
+    }
+
+    return this.prisma.agentCashHandover.findMany({ where, orderBy: { handoverDate: 'desc' }, include: this.include });
+  }
+
+  async submit(body: { submittedAmount: number; handoverDate: string; notes?: string }, user: any) {
+    const agent = await this.prisma.agent.findFirst({ where: { userId: user.id, isActive: true }, include: { user: true, market: true, manager: { include: { user: true } } } });
+    if (!agent) throw new BadRequestException('Agent account is not active.');
+    const { start, end } = this.dayRange(body.handoverDate);
+    const existingHandover = await this.prisma.agentCashHandover.findFirst({
+      where: { agentId: agent.id, handoverDate: { gte: start, lte: end } },
+    });
+    if (existingHandover) {
+      throw new BadRequestException('Cash handover already submitted for this date. It cannot be submitted again.');
+    }
+    const collected = await this.prisma.moneyTransaction.aggregate({
+      where: { agentId: agent.id, type: 'RECEIVE', isGap: false, status: { in: ['PENDING', 'COMPLETED'] }, entryDate: { gte: start, lte: end } },
+      _sum: { amount: true, latePaymentCharge: true },
+    });
+    const expectedAmount = Number(collected._sum.amount || 0) + Number(collected._sum.latePaymentCharge || 0);
+    const submittedAmount = Number(body.submittedAmount || 0);
+    const handover = await this.prisma.agentCashHandover.create({
+      data: {
+        agentId: agent.id,
+        managerId: agent.managerId,
+        marketId: agent.marketId,
+        agentUserId: user.id,
+        handoverDate: start,
+        expectedAmount: this.money(expectedAmount),
+        submittedAmount: this.money(submittedAmount),
+        difference: this.money(expectedAmount - submittedAmount),
+        notes: body.notes,
+      },
+      include: this.include,
+    });
+    await this.prisma.notification.create({
+      data: {
+        userId: agent.manager.userId,
+        title: 'Cash handover submitted',
+        message: `${agent.user.fullName} submitted ${this.money(submittedAmount)} cash handover.`,
+        meta: { handoverId: handover.id, agentId: agent.id },
+      },
+    });
+    return handover;
+  }
+
+  async verify(id: number, body: { verifiedAmount: number; notes?: string }, user: any) {
+    const handover = await this.prisma.agentCashHandover.findUnique({ where: { id }, include: this.include });
+    if (!handover) throw new NotFoundException('Cash handover not found.');
+    if (handover.status !== 'SUBMITTED') throw new BadRequestException(`Cash handover is already ${handover.status.toLowerCase()}.`);
+    const manager = await this.prisma.manager.findFirst({ where: { userId: user.id } });
+    if (!manager || manager.id !== handover.managerId) throw new BadRequestException('Only assigned manager can verify this handover.');
+    await this.ensureDayNotFinalized(handover.managerId, handover.handoverDate, handover.marketId);
+    const verifiedAmount = Number(body.verifiedAmount || 0);
+    const updated = await this.prisma.agentCashHandover.update({
+      where: { id },
+      data: {
+        verifiedAmount: this.money(verifiedAmount),
+        difference: this.money(Number(handover.expectedAmount || 0) - verifiedAmount),
+        status: 'VERIFIED',
+        verifiedById: user.id,
+        verifiedAt: new Date(),
+        notes: body.notes || handover.notes,
+      },
+      include: this.include,
+    });
+    if (handover.agentUserId) {
+      await this.prisma.notification.create({
+        data: {
+          userId: handover.agentUserId,
+          title: 'Cash handover verified',
+          message: `Manager verified ${this.money(verifiedAmount)} cash handover.`,
+          meta: { handoverId: id },
+        },
+      });
+    }
+    return updated;
+  }
+
+  async reject(id: number, body: { notes?: string }, user: any) {
+    const handover = await this.prisma.agentCashHandover.findUnique({ where: { id }, include: this.include });
+    if (!handover) throw new NotFoundException('Cash handover not found.');
+    if (handover.status !== 'SUBMITTED') throw new BadRequestException(`Cash handover is already ${handover.status.toLowerCase()}.`);
+    const manager = await this.prisma.manager.findFirst({ where: { userId: user.id } });
+    if (!manager || manager.id !== handover.managerId) throw new BadRequestException('Only assigned manager can reject this handover.');
+    await this.ensureDayNotFinalized(handover.managerId, handover.handoverDate, handover.marketId);
+    return this.prisma.agentCashHandover.update({
+      where: { id },
+      data: { status: 'REJECTED', verifiedById: user.id, verifiedAt: new Date(), notes: body.notes || handover.notes },
+      include: this.include,
+    });
+  }
+}

@@ -1,0 +1,526 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+model Role {
+  id          Int              @id @default(autoincrement())
+  name        RoleName         @unique
+  description String?
+  users       User[]
+  permissions RolePermission[]
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+}
+
+model Permission {
+  id          Int              @id @default(autoincrement())
+  name        String           @unique
+  description String?
+  roles       RolePermission[]
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+}
+
+model RolePermission {
+  id           Int        @id @default(autoincrement())
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  roleId       Int
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+  permissionId Int
+  createdAt    DateTime   @default(now())
+
+  @@unique([roleId, permissionId])
+}
+
+model User {
+  id                   Int                @id @default(autoincrement())
+  email                String             @unique
+  password             String
+  fullName             String
+  phone                String?
+  role                 Role               @relation(fields: [roleId], references: [id])
+  roleId               Int
+  isActive             Boolean            @default(true)
+  refreshToken         String?            @db.LongText
+  manager              Manager?
+  agent                Agent?
+  administeredBranches Branch[]           @relation("BranchAdmin")
+  auditLogs            AuditLog[]
+  backupSnapshots      BackupSnapshot[]
+  notifications        Notification[]
+  editRequests         EntryEditRequest[] @relation("EditRequester")
+  reviewedEditRequests EntryEditRequest[] @relation("EditReviewer")
+  sessions             UserSession[]
+  cashHandovers        AgentCashHandover[] @relation("CashHandoverAgentUser")
+  verifiedHandovers    AgentCashHandover[] @relation("CashHandoverVerifier")
+  createdAt            DateTime           @default(now())
+  updatedAt            DateTime           @updatedAt
+}
+
+model Branch {
+  id        Int            @id @default(autoincrement())
+  name      String
+  code      String         @unique
+  region    String?
+  address   String?
+  phone     String?
+  admin     User?          @relation("BranchAdmin", fields: [adminId], references: [id])
+  adminId   Int?
+  isActive  Boolean        @default(true)
+  markets   Market[]
+  managers  Manager[]
+  dayCloses DayClose[]
+  expenses  DailyExpense[]
+  accountingVouchers AccountingVoucher[]
+  cashMovements CashMovement[]
+  createdAt DateTime       @default(now())
+  updatedAt DateTime       @updatedAt
+}
+
+model Market {
+  id                Int                @id @default(autoincrement())
+  name              String
+  branch            Branch             @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  branchId          Int
+  isActive          Boolean            @default(true)
+  agents            Agent[]
+  shopOwners        ShopOwner[]
+  moneyTransactions MoneyTransaction[]
+  dayCloses         DayClose[]
+  expenses          DailyExpense[]
+  cashHandovers     AgentCashHandover[]
+  accountingVouchers AccountingVoucher[]
+  cashMovements CashMovement[]
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+
+  @@unique([branchId, name])
+}
+
+model Manager {
+  id                Int                @id @default(autoincrement())
+  user              User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId            Int                @unique
+  branch            Branch             @relation(fields: [branchId], references: [id])
+  branchId          Int
+  openingCash       Decimal            @default(0) @db.Decimal(12, 2)
+  assignedAt        DateTime           @default(now())
+  shopOwners        ShopOwner[]
+  agents            Agent[]
+  moneyTransactions MoneyTransaction[]
+  dayCloses         DayClose[]
+  expenses          DailyExpense[]
+  cashHandovers     AgentCashHandover[]
+  accountingVouchers AccountingVoucher[]
+  cashMovements CashMovement[]
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+}
+
+model Agent {
+  id                Int                @id @default(autoincrement())
+  user              User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId            Int                @unique
+  manager           Manager            @relation(fields: [managerId], references: [id], onDelete: Cascade)
+  managerId         Int
+  market            Market?            @relation(fields: [marketId], references: [id], onDelete: SetNull)
+  marketId          Int?
+  isActive          Boolean            @default(true)
+  moneyTransactions MoneyTransaction[]
+  cashHandovers      AgentCashHandover[]
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+
+  @@index([managerId])
+  @@index([marketId])
+}
+
+model ShopOwner {
+  id                Int                @id @default(autoincrement())
+  customerCode      String             @unique
+  fullName          String
+  shopName          String
+  phone             String?
+  address           String?
+  aadhaarNo         String?
+  panNo             String?
+  referenceName     String?
+  referencePhone    String?
+  guarantorName     String?
+  guarantorPhone    String?
+  customerStatus    CustomerStatus      @default(GOOD)
+  kycStatus         KycStatus           @default(REVIEW_REQUIRED)
+  riskCategory      CustomerRiskCategory @default(MEDIUM)
+  ckycNumber        String?
+  kycVerifiedAt     DateTime?
+  kycReviewDate     DateTime?
+  consentAt         DateTime?
+  routeOrder        Int                 @default(0)
+  market            Market             @relation(fields: [marketId], references: [id])
+  marketId          Int
+  manager           Manager?           @relation(fields: [managerId], references: [id])
+  managerId         Int?
+  isActive          Boolean            @default(true)
+  loanAccounts      LoanAccount[]
+  moneyTransactions MoneyTransaction[]
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+}
+
+model AgentCashHandover {
+  id              Int                  @id @default(autoincrement())
+  agent           Agent                @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  agentId         Int
+  manager         Manager              @relation(fields: [managerId], references: [id], onDelete: Cascade)
+  managerId       Int
+  market          Market?              @relation(fields: [marketId], references: [id])
+  marketId        Int?
+  handoverDate    DateTime
+  expectedAmount  Decimal              @db.Decimal(12, 2)
+  submittedAmount Decimal              @db.Decimal(12, 2)
+  verifiedAmount  Decimal?             @db.Decimal(12, 2)
+  difference      Decimal              @default(0) @db.Decimal(12, 2)
+  status          CashHandoverStatus    @default(SUBMITTED)
+  notes           String?
+  agentUser       User?                @relation("CashHandoverAgentUser", fields: [agentUserId], references: [id])
+  agentUserId     Int?
+  verifiedBy      User?                @relation("CashHandoverVerifier", fields: [verifiedById], references: [id])
+  verifiedById    Int?
+  verifiedAt      DateTime?
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+
+  @@index([agentId, handoverDate])
+  @@index([managerId, handoverDate])
+  @@unique([agentId, handoverDate])
+}
+
+model UserSession {
+  id         Int       @id @default(autoincrement())
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId     Int
+  tokenHint  String?
+  role       String?
+  device     String?
+  ipAddress  String?
+  revoked    Boolean   @default(false)
+  createdAt  DateTime  @default(now())
+  revokedAt  DateTime?
+
+  @@index([userId, revoked])
+}
+
+model LoanAccount {
+  id               Int                @id @default(autoincrement())
+  accountNo        String             @unique
+  shopOwner        ShopOwner          @relation(fields: [shopOwnerId], references: [id], onDelete: Cascade)
+  shopOwnerId      Int
+  principalAmount  Decimal            @db.Decimal(12, 2)
+  totalReceivable  Decimal            @default(0) @db.Decimal(12, 2)
+  dailyInstallment Decimal            @db.Decimal(12, 2)
+  totalDays        Int                @default(60)
+  startDate        DateTime
+  maturityDate     DateTime?
+  processingFee    Decimal            @default(0) @db.Decimal(12, 2)
+  otherCharges     Decimal            @default(0) @db.Decimal(12, 2)
+  netDisbursedAmount Decimal?          @db.Decimal(12, 2)
+  kfsAcknowledgedAt DateTime?
+  status           LoanStatus         @default(ACTIVE)
+  notes            String?
+  transactions     MoneyTransaction[]
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+}
+
+enum KycStatus {
+  REVIEW_REQUIRED
+  VERIFIED
+  REJECTED
+  EXPIRED
+}
+
+enum CustomerRiskCategory {
+  LOW
+  MEDIUM
+  HIGH
+}
+
+model MoneyTransaction {
+  id                Int                @id @default(autoincrement())
+  transactionNo     String             @unique
+  type              MoneyFlowType
+  shopOwner         ShopOwner          @relation(fields: [shopOwnerId], references: [id])
+  shopOwnerId       Int
+  loanAccount       LoanAccount?       @relation(fields: [loanAccountId], references: [id])
+  loanAccountId     Int?
+  manager           Manager            @relation(fields: [managerId], references: [id])
+  managerId         Int
+  agent             Agent?             @relation(fields: [agentId], references: [id])
+  agentId           Int?
+  market            Market             @relation(fields: [marketId], references: [id])
+  marketId          Int
+  amount            Decimal            @db.Decimal(12, 2)
+  latePaymentCharge Decimal            @default(0) @db.Decimal(12, 2)
+  paymentMode       PaymentMode        @default(CASH)
+  entryDate         DateTime
+  collectionDay     Int?
+  isGap             Boolean            @default(false)
+  purpose           String?
+  notes             String?
+  status            TransactionStatus  @default(COMPLETED)
+  editRequests      EntryEditRequest[]
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+
+  @@index([type, entryDate])
+  @@index([shopOwnerId, entryDate])
+}
+
+model DayClose {
+  id             Int            @id @default(autoincrement())
+  manager        Manager        @relation(fields: [managerId], references: [id])
+  managerId      Int
+  branch         Branch         @relation(fields: [branchId], references: [id])
+  branchId       Int
+  market         Market?        @relation(fields: [marketId], references: [id])
+  marketId       Int?
+  closeDate      DateTime
+  openingCash    Decimal        @db.Decimal(12, 2)
+  sentAmount     Decimal        @db.Decimal(12, 2)
+  receivedAmount Decimal        @db.Decimal(12, 2)
+  expenseAmount  Decimal        @default(0) @db.Decimal(12, 2)
+  cashMovementAmount Decimal     @default(0) @db.Decimal(12, 2)
+  handoverAmount Decimal        @db.Decimal(12, 2)
+  notes          String?
+  status         DayCloseStatus @default(DRAFT)
+  accountingVouchers AccountingVoucher[]
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  @@unique([managerId, closeDate, marketId])
+}
+
+model CashMovement {
+  id           Int              @id @default(autoincrement())
+  movementNo   String           @unique
+  type         CashMovementType
+  amount       Decimal          @db.Decimal(12, 2)
+  movementDate DateTime
+  manager      Manager          @relation(fields: [managerId], references: [id])
+  managerId    Int
+  branch       Branch           @relation(fields: [branchId], references: [id])
+  branchId     Int
+  market       Market?          @relation(fields: [marketId], references: [id])
+  marketId     Int?
+  reference    String?
+  notes        String?
+  createdAt    DateTime         @default(now())
+
+  @@index([managerId, movementDate])
+  @@index([branchId, movementDate])
+}
+
+model AccountingVoucher {
+  id           Int                   @id @default(autoincrement())
+  voucherNo    String                @unique
+  businessDate DateTime
+  sourceType   AccountingSourceType
+  sourceId     Int
+  description  String
+  manager      Manager               @relation(fields: [managerId], references: [id])
+  managerId    Int
+  branch       Branch                @relation(fields: [branchId], references: [id])
+  branchId     Int
+  market       Market?               @relation(fields: [marketId], references: [id])
+  marketId     Int?
+  dayClose     DayClose              @relation(fields: [dayCloseId], references: [id])
+  dayCloseId   Int
+  totalDebit   Decimal               @db.Decimal(12, 2)
+  totalCredit  Decimal               @db.Decimal(12, 2)
+  status       AccountingVoucherStatus @default(POSTED)
+  lines        AccountingLedgerLine[]
+  createdAt    DateTime              @default(now())
+
+  @@unique([dayCloseId, sourceType, sourceId])
+  @@index([businessDate, branchId])
+  @@index([managerId, businessDate])
+  @@index([marketId, businessDate])
+}
+
+model AccountingLedgerLine {
+  id          Int               @id @default(autoincrement())
+  voucher     AccountingVoucher @relation(fields: [voucherId], references: [id], onDelete: Restrict)
+  voucherId   Int
+  accountCode String
+  accountName String
+  debit       Decimal           @default(0) @db.Decimal(12, 2)
+  credit      Decimal           @default(0) @db.Decimal(12, 2)
+  party       String?
+  memo        String?
+  createdAt   DateTime          @default(now())
+
+  @@index([voucherId])
+  @@index([accountCode])
+}
+
+model DailyExpense {
+  id          Int             @id @default(autoincrement())
+  manager     Manager         @relation(fields: [managerId], references: [id])
+  managerId   Int
+  branch      Branch          @relation(fields: [branchId], references: [id])
+  branchId    Int
+  market      Market?         @relation(fields: [marketId], references: [id])
+  marketId    Int?
+  category    ExpenseCategory
+  amount      Decimal         @db.Decimal(12, 2)
+  expenseDate DateTime
+  paidTo      String?
+  notes       String?
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+
+  @@index([branchId, expenseDate])
+  @@index([managerId, expenseDate])
+  @@index([marketId, expenseDate])
+}
+
+model AuditLog {
+  id        Int      @id @default(autoincrement())
+  user      User?    @relation(fields: [userId], references: [id])
+  userId    Int?
+  action    String
+  resource  String
+  detail    String?
+  ipAddress String?
+  userAgent String?
+  createdAt DateTime @default(now())
+}
+
+model BackupSnapshot {
+  id          Int      @id @default(autoincrement())
+  type        String
+  label       String
+  payload     Json
+  createdBy   User?    @relation(fields: [createdById], references: [id])
+  createdById Int?
+  createdAt   DateTime @default(now())
+}
+
+model Notification {
+  id        Int      @id @default(autoincrement())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId    Int
+  title     String
+  message   String
+  read      Boolean  @default(false)
+  meta      Json?
+  createdAt DateTime @default(now())
+}
+
+model EntryEditRequest {
+  id            Int               @id @default(autoincrement())
+  transaction   MoneyTransaction  @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+  transactionId Int
+  requester     User              @relation("EditRequester", fields: [requesterId], references: [id])
+  requesterId   Int
+  reviewer      User?             @relation("EditReviewer", fields: [reviewerId], references: [id])
+  reviewerId    Int?
+  reason        String
+  requestedData Json?
+  status        EditRequestStatus @default(PENDING)
+  reviewNote    String?
+  createdAt     DateTime          @default(now())
+  reviewedAt    DateTime?
+}
+
+enum RoleName {
+  SUPER_ADMIN
+  ADMIN
+  MANAGER
+  AGENT
+}
+
+enum CustomerStatus {
+  GOOD
+  WATCH
+  HOLD
+  DO_NOT_LOAN
+}
+
+enum CashHandoverStatus {
+  SUBMITTED
+  VERIFIED
+  REJECTED
+}
+
+enum LoanStatus {
+  ACTIVE
+  CLOSED
+  DEFAULTED
+  CANCELLED
+}
+
+enum MoneyFlowType {
+  SEND
+  RECEIVE
+}
+
+enum PaymentMode {
+  CASH
+  UPI
+  BANK_TRANSFER
+  CHEQUE
+}
+
+enum TransactionStatus {
+  PENDING
+  COMPLETED
+  CANCELLED
+}
+
+enum ExpenseCategory {
+  PETROL
+  AGENT_FOOD
+  VEGETABLE
+  SALARY
+  ADVANCE
+  OFFICE
+  OTHER
+}
+
+enum EditRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum DayCloseStatus {
+  DRAFT
+  SUBMITTED
+  APPROVED
+}
+
+enum AccountingSourceType {
+  DISBURSEMENT
+  COLLECTION
+  EXPENSE
+  CASH_HANDOVER
+  CASH_MOVEMENT
+}
+
+enum CashMovementType {
+  BANK_DEPOSIT
+  BANK_WITHDRAWAL
+  CASH_ADJUSTMENT_IN
+  CASH_ADJUSTMENT_OUT
+}
+
+enum AccountingVoucherStatus {
+  POSTED
+  REVERSED
+}

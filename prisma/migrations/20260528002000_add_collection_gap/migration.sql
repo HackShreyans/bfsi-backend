@@ -1,0 +1,1 @@
+ALTER TABLE `MoneyTransaction` ADD COLUMN `isGap` BOOLEAN NOT NULL DEFAULT false;

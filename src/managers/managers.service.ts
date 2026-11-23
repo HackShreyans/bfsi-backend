@@ -1,0 +1,117 @@
+import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import * as bcrypt from 'bcrypt';
+import { RoleName } from '@prisma/client';
+import { PrismaService } from '../shared/prisma.service';
+import { CreateManagerDto } from './dto/create-manager.dto';
+import { UpdateManagerDto } from './dto/update-manager.dto';
+
+@Injectable()
+export class ManagersService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async create(dto: CreateManagerDto) {
+    const [branch, existingUser, managerRole] = await Promise.all([
+      this.prisma.branch.findUnique({ where: { id: dto.branchId } }),
+      this.prisma.user.findUnique({ where: { email: dto.email }, include: { role: true, manager: true } }),
+      this.prisma.role.findUnique({ where: { name: RoleName.MANAGER } }),
+    ]);
+
+    if (!branch) throw new NotFoundException('Branch not found');
+    if (existingUser && existingUser.role.name !== RoleName.MANAGER) {
+      throw new ConflictException('Email already has a login');
+    }
+    if (!managerRole) throw new NotFoundException('Manager role not found');
+
+    const password = await bcrypt.hash(dto.password, 12);
+
+    return this.prisma.$transaction(async (tx) => {
+      const user = existingUser
+        ? await tx.user.update({
+            where: { id: existingUser.id },
+            data: {
+              fullName: dto.fullName,
+              phone: dto.phone,
+              password,
+              roleId: managerRole.id,
+              isActive: true,
+              refreshToken: null,
+            },
+          })
+        : await tx.user.create({
+            data: {
+              fullName: dto.fullName,
+              email: dto.email,
+              phone: dto.phone,
+              password,
+              roleId: managerRole.id,
+            },
+          });
+
+      if (existingUser?.manager) {
+        return tx.manager.update({
+          where: { id: existingUser.manager.id },
+          data: {
+            branchId: dto.branchId,
+            openingCash: dto.openingCash || 0,
+          },
+          include: { user: { include: { role: true } }, branch: true },
+        });
+      }
+
+      return tx.manager.create({
+        data: {
+          userId: user.id,
+          branchId: dto.branchId,
+          openingCash: dto.openingCash || 0,
+        },
+        include: { user: { include: { role: true } }, branch: true },
+      });
+    });
+  }
+
+  list() {
+    return this.prisma.manager.findMany({
+      include: { user: { include: { role: true } }, branch: true },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  findOne(id: number) {
+    return this.prisma.manager.findUnique({
+      where: { id },
+      include: {
+        user: { include: { role: true } },
+        branch: true,
+        shopOwners: { include: { market: true, loanAccounts: true } },
+      },
+    });
+  }
+
+  async update(id: number, dto: UpdateManagerDto) {
+    return this.prisma.manager.update({
+      where: { id },
+      data: {
+        ...(dto.branchId ? { branch: { connect: { id: dto.branchId } } } : {}),
+      },
+      include: { user: { include: { role: true } }, branch: true },
+    });
+  }
+
+  async remove(id: number) {
+    const manager = await this.prisma.manager.findUnique({ where: { id } });
+    if (!manager) throw new NotFoundException('Manager not found');
+    const user = await this.prisma.user.update({
+      where: { id: manager.userId },
+      data: { isActive: false, refreshToken: null },
+    });
+    await this.prisma.auditLog.create({
+      data: {
+        userId: manager.userId,
+        action: 'MANAGER_DEACTIVATED',
+        resource: 'Manager',
+        detail: `Deactivated manager login ${user.email}`,
+      },
+    });
+    return { id, deactivated: true };
+  }
+}
