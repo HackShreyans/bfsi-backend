@@ -4,6 +4,13 @@ import { PrismaService } from '../shared/prisma.service';
 import { CreateAgentDto } from './dto/create-agent.dto';
 import { UpdateAgentDto } from './dto/update-agent.dto';
 
+const AGENT_INCLUDE = {
+  user: true,
+  market: true,
+  markets: { include: { market: true }, orderBy: { marketId: 'asc' as const } },
+  manager: { include: { user: true, branch: true } },
+};
+
 @Injectable()
 export class AgentsService {
   constructor(private readonly prisma: PrismaService) {}
@@ -17,13 +24,20 @@ export class AgentsService {
     if (!market) throw new BadRequestException('Selected market does not belong to this manager branch.');
   }
 
+  /** Validates every market against the manager's branch and returns the unique list. */
+  private async resolveMarketIds(managerId: number, marketIds?: number[], marketId?: number | null) {
+    const ids = [...new Set((marketIds ?? (marketId ? [marketId] : [])).map(Number))];
+    for (const id of ids) await this.ensureMarketBelongsToManagerBranch(managerId, id);
+    return ids;
+  }
+
   list(managerId?: number) {
     return this.prisma.agent.findMany({
       where: {
         ...(managerId ? { managerId } : {}),
       },
       orderBy: { createdAt: 'desc' },
-      include: { user: true, market: true, manager: { include: { user: true, branch: true } } },
+      include: AGENT_INCLUDE,
     });
   }
 
@@ -41,7 +55,8 @@ export class AgentsService {
   }
 
   async create(dto: CreateAgentDto) {
-    await this.ensureMarketBelongsToManagerBranch(dto.managerId, dto.marketId);
+    const marketIds = await this.resolveMarketIds(dto.managerId, dto.marketIds, dto.marketId);
+    const primaryMarketId = dto.marketId && marketIds.includes(dto.marketId) ? dto.marketId : marketIds[0] ?? null;
     const password = await bcrypt.hash(dto.password, 12);
     const existingUser = await this.prisma.user.findUnique({ where: { email: dto.email }, include: { role: true, agent: true } });
     if (existingUser && existingUser.role.name !== 'AGENT') {
@@ -87,10 +102,10 @@ export class AgentsService {
           where: { id: existingUser.agent.id },
           data: {
             managerId: dto.managerId,
-            marketId: dto.marketId,
+            marketId: primaryMarketId,
             isActive: true,
           },
-          include: { user: true, market: true, manager: { include: { user: true, branch: true } } },
+          include: AGENT_INCLUDE,
         });
       }
 
@@ -98,9 +113,10 @@ export class AgentsService {
         data: {
           userId: user.id,
           managerId: dto.managerId,
-          marketId: dto.marketId,
+          marketId: primaryMarketId,
+          markets: { create: marketIds.map((marketId) => ({ marketId })) },
         },
-        include: { user: true, market: true, manager: { include: { user: true, branch: true } } },
+        include: AGENT_INCLUDE,
       });
     });
   }
@@ -108,7 +124,15 @@ export class AgentsService {
   async update(id: number, dto: UpdateAgentDto, actorId?: number) {
     const agent = await this.prisma.agent.findUnique({ where: { id }, include: { user: true } });
     if (!agent) throw new NotFoundException('Agent not found.');
-    await this.ensureMarketBelongsToManagerBranch(agent.managerId, dto.marketId);
+    const reassign = dto.marketIds !== undefined || dto.marketId !== undefined;
+    const marketIds = reassign ? await this.resolveMarketIds(agent.managerId, dto.marketIds, dto.marketId) : [];
+    const primaryMarketId = !reassign
+      ? agent.marketId
+      : dto.marketId && marketIds.includes(dto.marketId)
+        ? dto.marketId
+        : agent.marketId && marketIds.includes(agent.marketId)
+          ? agent.marketId
+          : marketIds[0] ?? null;
 
     if (dto.email && dto.email !== agent.user.email) {
       const duplicate = await this.prisma.user.findUnique({ where: { email: dto.email }, select: { id: true } });
@@ -128,20 +152,26 @@ export class AgentsService {
           ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
         },
       });
+      if (reassign) {
+        await tx.agentMarket.deleteMany({ where: { agentId: id } });
+        if (marketIds.length) await tx.agentMarket.createMany({ data: marketIds.map((marketId) => ({ agentId: id, marketId })) });
+      }
       const updated = await tx.agent.update({
         where: { id },
         data: {
-          ...(dto.marketId !== undefined ? { marketId: dto.marketId } : {}),
+          ...(reassign ? { marketId: primaryMarketId } : {}),
           ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
         },
-        include: { user: true, market: true, manager: { include: { user: true, branch: true } } },
+        include: AGENT_INCLUDE,
       });
       await tx.auditLog.create({
         data: {
           userId: actorId,
           action: 'AGENT_UPDATED',
           resource: 'Agent',
-          detail: `Updated credentials or market assignment for ${updated.user.email}`,
+          detail: reassign
+            ? `Updated ${updated.user.email}; markets: ${updated.markets.map((item) => item.market.name).join(', ') || 'none'}`
+            : `Updated credentials for ${updated.user.email}`,
         },
       });
       return updated;

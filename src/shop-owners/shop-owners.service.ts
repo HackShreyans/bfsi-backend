@@ -3,6 +3,7 @@ import { PrismaService } from '../shared/prisma.service';
 import { CreateLoanAccountDto } from './dto/create-loan-account.dto';
 import { CreateShopOwnerDto } from './dto/create-shop-owner.dto';
 import { UpdateShopOwnerDto } from './dto/update-shop-owner.dto';
+import { agentMarketIds } from '../common/agent-markets';
 
 @Injectable()
 export class ShopOwnersService {
@@ -21,10 +22,10 @@ export class ShopOwnersService {
     return this.prisma.shopOwner.create({ data: this.customerData(dto) as any, include: { market: true, manager: { include: { user: true } } } });
   }
 
-  list(filters: { marketId?: number; managerId?: number }) {
+  list(filters: { marketId?: number; marketIds?: number[]; managerId?: number }) {
     return this.prisma.shopOwner.findMany({
       where: {
-        ...(filters.marketId ? { marketId: filters.marketId } : {}),
+        ...(filters.marketId ? { marketId: filters.marketId } : filters.marketIds ? { marketId: { in: filters.marketIds } } : {}),
         ...(filters.managerId ? { managerId: filters.managerId } : {}),
       },
       orderBy: [{ routeOrder: 'asc' }, { createdAt: 'desc' }],
@@ -38,9 +39,13 @@ export class ShopOwnersService {
 
   async listForUser(user: any, filters: { marketId?: number; managerId?: number }) {
     if (user?.role === 'AGENT') {
-      const agent = await this.prisma.agent.findUnique({ where: { userId: user.id }, select: { marketId: true, managerId: true } });
-      if (!agent?.marketId) return [];
-      return this.list({ marketId: agent.marketId, managerId: agent.managerId });
+      const agent = await this.prisma.agent.findUnique({ where: { userId: user.id }, select: { id: true, marketId: true, managerId: true } });
+      if (!agent) return [];
+      const marketIds = await agentMarketIds(this.prisma, agent);
+      if (!marketIds.length) return [];
+      // An agent may narrow to one of their markets, never widen beyond them.
+      if (filters.marketId) return marketIds.includes(Number(filters.marketId)) ? this.list({ marketId: Number(filters.marketId), managerId: agent.managerId }) : [];
+      return this.list({ marketIds, managerId: agent.managerId });
     }
     if (user?.role === 'MANAGER') {
       const manager = await this.prisma.manager.findUnique({ where: { userId: user.id }, select: { id: true, branchId: true } });
@@ -69,11 +74,12 @@ export class ShopOwnersService {
   async findOneForUser(id: number, user: any) {
     if (!['MANAGER', 'AGENT'].includes(user?.role)) return this.findOne(id);
     const allowed = user.role === 'AGENT'
-      ? await this.prisma.agent.findUnique({ where: { userId: user.id }, select: { marketId: true, managerId: true } })
+      ? await this.prisma.agent.findUnique({ where: { userId: user.id }, select: { id: true, marketId: true, managerId: true } })
       : await this.prisma.manager.findUnique({ where: { userId: user.id }, select: { id: true } });
+    const agentMarkets = user.role === 'AGENT' && allowed ? await agentMarketIds(this.prisma, allowed as any) : [];
     const owner = await this.prisma.shopOwner.findFirst({
       where: user.role === 'AGENT'
-        ? { id, marketId: (allowed as any)?.marketId || -1, managerId: (allowed as any)?.managerId || -1 }
+        ? { id, marketId: { in: agentMarkets.length ? agentMarkets : [-1] }, managerId: (allowed as any)?.managerId || -1 }
         : { id, managerId: (allowed as any)?.id || -1 },
     });
     if (!owner) throw new NotFoundException('Customer not found in your assigned scope.');

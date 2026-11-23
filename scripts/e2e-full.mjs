@@ -1,6 +1,8 @@
 // Full business-flow test for Cred Manager (BFSI): owner -> admin -> manager -> agent.
 // Every money figure is checked to the paisa, every rule and permission is exercised.
-// Usage (backend running): node scripts/e2e-full.mjs <unique-suffix>
+// Creates many users and money records: run it ONLY against a separate test database.
+// It bootstraps from owner@marketfinance.local / Finance@1234, which must exist in that database.
+// Usage: API=http://localhost:4100/api node scripts/e2e-full.mjs <unique-suffix>
 const BASE = process.env.API || 'http://localhost:4000/api';
 const SUFFIX = process.argv[2] || `run${Date.now().toString().slice(-5)}`;
 const PW = 'Test@12345';
@@ -459,6 +461,59 @@ await t('Wrong password and missing token are refused', async () => {
   no(await call(null, 'GET', '/money-transactions'), 'no token', [401]);
 });
 await t('No API response leaked a password hash or refresh token', async () => { if (leaks.length) throw new Error(leaks.slice(0, 3).join('; ')); });
+
+// ======================================================================
+head('8. AGENT WITH SEVERAL MARKETS (branch B)');
+await t('Admin adds a second market B2 to branch B', async () => {
+  S.mB2 = ok(await call(S.admin, 'POST', '/markets', { name: `${SUFFIX} Market B2`, branchId: S.branchB.id }), 'B2');
+});
+await t('Manager B creates an agent for markets B1 + B2', async () => {
+  S.agB = ok(await call(S.mgrBTok, 'POST', '/agents', { fullName: `${SUFFIX} Agent Multi`, email: mail('agentmulti'), password: PW, managerId: S.mgrB.id, marketIds: [S.mB1.id, S.mB2.id] }), 'agent');
+  same((S.agB.markets || []).length, 2, 'assigned markets');
+});
+await t('Assigning a market from another branch is refused', async () =>
+  no(await call(S.mgrBTok, 'POST', '/agents', { fullName: 'X', email: mail('agentbad'), password: PW, managerId: S.mgrB.id, marketIds: [S.mB1.id, S.mA1.id] }), 'cross', [400, 404]));
+const custB = (n, market) => call(S.mgrBTok, 'POST', '/shop-owners', { customerCode: `${SUFFIX}-B${n}`.toUpperCase(), fullName: `${SUFFIX} B Customer ${n}`, shopName: `${SUFFIX} B Shop ${n}`, aadhaarNo: `8888777766${pad(n)}`, kycStatus: 'VERIFIED', kycVerifiedAt: new Date().toISOString(), consentAt: new Date().toISOString(), marketId: market });
+const lendB = (c, market) => call(S.mgrBTok, 'POST', '/money-transactions', { type: 'SEND', shopOwnerId: c.id, managerId: S.mgrB.id, marketId: market, amount: 1000, paymentMode: 'CASH', entryDate: today, totalDays: 10, totalReceivable: 1200, dailyInstallment: 120, kfsAcknowledgedAt: new Date().toISOString() });
+await t('Manager B lends to one customer in B1 and one in B2', async () => {
+  S.b1 = ok(await custB(1, S.mB1.id), 'b1'); S.b2 = ok(await custB(2, S.mB2.id), 'b2');
+  ok(await lendB(S.b1, S.mB1.id), 'loan b1'); ok(await lendB(S.b2, S.mB2.id), 'loan b2');
+  S.lb1 = (await loanOf(S.b1, S.mgrBTok))[0]; S.lb2 = (await loanOf(S.b2, S.mgrBTok))[0];
+});
+await t('Agent signs in and gets both markets in their profile', async () => {
+  const r = await login(mail('agentmulti')); S.agMulti = r.accessToken;
+  const ids = (r.user.agent?.markets || []).map((m) => m.id).sort();
+  same(JSON.stringify(ids), JSON.stringify([S.mB1.id, S.mB2.id].sort()), 'profile markets');
+});
+await t('Agent sees customers of both markets and nothing else', async () => {
+  const list = ok(await call(S.agMulti, 'GET', '/shop-owners'), 'list');
+  const ids = list.map((c) => c.id);
+  if (!ids.includes(S.b1.id) || !ids.includes(S.b2.id)) throw new Error('missing a market');
+  if (list.some((c) => ![S.mB1.id, S.mB2.id].includes(c.marketId))) throw new Error('sees outside markets');
+  const onlyB2 = ok(await call(S.agMulti, 'GET', '/shop-owners', null, { marketId: S.mB2.id }), 'filter');
+  if (onlyB2.some((c) => c.marketId !== S.mB2.id)) throw new Error('market filter leaks');
+  const outside = ok(await call(S.agMulti, 'GET', '/shop-owners', null, { marketId: S.mA1.id }), 'outside');
+  same(outside.length, 0, 'outside market filter');
+});
+await t('Agent collects in both markets; each entry is recorded under the customer\'s market', async () => {
+  const body = (c, l) => ({ type: 'RECEIVE', shopOwnerId: c.id, loanAccountId: l.id, managerId: S.mgrB.id, marketId: c.marketId, amount: 120, paymentMode: 'CASH', entryDate: today, collectionDay: 1, status: 'PENDING' });
+  const e1 = ok(await call(S.agMulti, 'POST', '/money-transactions', body(S.b1, S.lb1)), 'b1');
+  const e2 = ok(await call(S.agMulti, 'POST', '/money-transactions', { ...body(S.b2, S.lb2), marketId: S.mB1.id }), 'b2');
+  same(e1.marketId, S.mB1.id, 'entry 1 market'); same(e2.marketId, S.mB2.id, 'entry 2 market (customer market, not the one sent)');
+  S.eB2 = e2;
+});
+await t('Agent cannot collect from a branch A customer', async () =>
+  no(await call(S.agMulti, 'POST', '/money-transactions', { type: 'RECEIVE', shopOwnerId: S.c2.id, loanAccountId: S.loan2.id, managerId: S.mgrB.id, marketId: S.mA1.id, amount: 1, paymentMode: 'CASH', entryDate: today }), 'cross', [400]));
+await t('Removing market B2 from the agent takes access away immediately', async () => {
+  ok(await call(S.mgrBTok, 'PATCH', `/agents/${S.agB.id}`, { marketIds: [S.mB1.id] }), 'reassign');
+  const list = ok(await call(S.agMulti, 'GET', '/shop-owners'), 'list');
+  if (list.some((c) => c.id === S.b2.id)) throw new Error('still sees B2 customer');
+  no(await call(S.agMulti, 'GET', `/shop-owners/${S.b2.id}`), 'view', [403, 404]);
+});
+await t('Manager B can still verify the B2 entry (agent was assigned when it was collected)', async () => {
+  const v = ok(await call(S.mgrBTok, 'PATCH', `/money-transactions/${S.eB2.id}`, { amount: 120, entryDate: today, isGap: false, status: 'COMPLETED' }), 'verify');
+  same(v.status, 'COMPLETED', 'status');
+});
 
 // ======================================================================
 const failed = results.filter((r) => !r.ok);

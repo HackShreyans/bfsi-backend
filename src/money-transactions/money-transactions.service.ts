@@ -6,6 +6,7 @@ import { FilterMoneyTransactionsDto } from './dto/filter-money-transactions.dto'
 import { UpdateMoneyTransactionDto } from './dto/update-money-transaction.dto';
 import { businessDateKey, assertNotFutureDate } from '../common/business-date';
 import { AccountingLedgerService } from '../accounting-ledger/accounting-ledger.service';
+import { agentMarketIds } from '../common/agent-markets';
 
 @Injectable()
 export class MoneyTransactionsService {
@@ -66,8 +67,9 @@ export class MoneyTransactionsService {
       include: { market: true },
     });
     if (!agent) throw new BadRequestException('Selected agent is not active for this manager.');
-    if (!agent.marketId) throw new BadRequestException('Selected agent has no market assigned. Assign a market from Agents first.');
-    if (agent.marketId !== marketId) throw new BadRequestException('Selected agent is assigned to a different market.');
+    const marketIds = await agentMarketIds(this.prisma, agent);
+    if (!marketIds.length) throw new BadRequestException('Selected agent has no market assigned. Assign a market from Agents first.');
+    if (!marketIds.includes(marketId)) throw new BadRequestException('Selected agent is not assigned to this market.');
   }
 
   private async refreshLoanStatus(tx: Prisma.TransactionClient, loanAccountId?: number | null) {
@@ -220,11 +222,12 @@ export class MoneyTransactionsService {
       include: { market: true },
     });
     if (!agent) throw new BadRequestException('Agent account is not active.');
-    if (!agent.marketId) throw new BadRequestException('No market assigned. Ask manager to assign a market.');
+    const marketIds = await agentMarketIds(this.prisma, agent);
+    if (!marketIds.length) throw new BadRequestException('No market assigned. Ask manager to assign a market.');
     if (dto.type !== 'RECEIVE') throw new BadRequestException('Agents can submit repayment collections only.');
 
     const shopOwner = await this.prisma.shopOwner.findFirst({
-      where: { id: dto.shopOwnerId, marketId: agent.marketId, isActive: true },
+      where: { id: dto.shopOwnerId, marketId: { in: marketIds }, managerId: agent.managerId, isActive: true },
       include: { loanAccounts: true },
     });
     if (!shopOwner) throw new BadRequestException('Customer does not belong to your assigned market.');
@@ -233,7 +236,8 @@ export class MoneyTransactionsService {
       ...dto,
       managerId: agent.managerId,
       agentId: agent.id,
-      marketId: agent.marketId,
+      // Record against the customer's own market (agents may cover several markets).
+      marketId: shopOwner.marketId,
       status: 'PENDING' as any,
     });
     const manager = await this.prisma.manager.findUnique({ where: { id: agent.managerId }, include: { user: true } });
@@ -243,17 +247,18 @@ export class MoneyTransactionsService {
           userId: manager.userId,
           title: 'Agent collection pending',
           message: `${transaction.agent?.user.fullName || 'Agent'} submitted ${transaction.isGap ? 'a gap' : this.money(Number(transaction.amount))} for ${transaction.shopOwner.shopName}.`,
-          meta: { transactionId: transaction.id, agentId: agent.id, marketId: agent.marketId },
+          meta: { transactionId: transaction.id, agentId: agent.id, marketId: shopOwner.marketId },
         },
       });
     }
     return transaction;
   }
 
-  list(filters: FilterMoneyTransactionsDto) {
+  list(filters: FilterMoneyTransactionsDto, marketIds?: number[]) {
     const where: any = {};
     if (filters.type) where.type = filters.type;
     if (filters.marketId) where.marketId = filters.marketId;
+    else if (marketIds) where.marketId = { in: marketIds };
     if (filters.managerId) where.managerId = filters.managerId;
     if (filters.shopOwnerId) where.shopOwnerId = filters.shopOwnerId;
     if (filters.agentId) where.agentId = filters.agentId;
@@ -317,14 +322,16 @@ export class MoneyTransactionsService {
     const userId = user?.sub || user?.id;
     if (!userId) return [];
     const agent = await this.prisma.agent.findFirst({ where: { userId, isActive: true } });
-    if (!agent?.marketId) return [];
+    if (!agent) return [];
+    const marketIds = await agentMarketIds(this.prisma, agent);
+    if (!marketIds.length) return [];
+    if (filters.marketId && !marketIds.includes(Number(filters.marketId))) return [];
     return this.list({
       ...filters,
       type: 'RECEIVE' as any,
       managerId: agent.managerId,
       agentId: agent.id,
-      marketId: agent.marketId,
-    });
+    }, filters.marketId ? undefined : marketIds);
   }
 
   findOne(id: number) {
@@ -346,10 +353,11 @@ export class MoneyTransactionsService {
     const record = role === 'MANAGER'
       ? await this.prisma.manager.findUnique({ where: { userId: user.id }, select: { id: true } })
       : await this.prisma.agent.findUnique({ where: { userId: user.id }, select: { id: true, managerId: true, marketId: true } });
+    const agentMarkets = role === 'AGENT' && record ? await agentMarketIds(this.prisma, record as any) : [];
     const transaction = await this.prisma.moneyTransaction.findFirst({
       where: role === 'MANAGER'
         ? { id, managerId: (record as any)?.id || -1 }
-        : { id, type: 'RECEIVE', agentId: (record as any)?.id || -1, managerId: (record as any)?.managerId || -1, marketId: (record as any)?.marketId || -1 },
+        : { id, type: 'RECEIVE', agentId: (record as any)?.id || -1, managerId: (record as any)?.managerId || -1, marketId: { in: agentMarkets.length ? agentMarkets : [-1] } },
     });
     if (!transaction) throw new NotFoundException('Transaction not found in your assigned scope.');
     return this.findOne(id);

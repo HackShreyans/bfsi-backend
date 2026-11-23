@@ -60,6 +60,12 @@ export class AuthService {
               branchName: user.agent.manager?.branch?.name,
               marketId: user.agent.marketId,
               marketName: user.agent.market?.name,
+              // All assigned markets (primary first), for market-wise customer lists.
+              markets: (() => {
+                const list: Array<{ id: number; name: string }> = (user.agent.markets || []).map((item: { market: { id: number; name: string } }) => ({ id: item.market.id, name: item.market.name }));
+                if (user.agent.market && !list.some((item: { id: number }) => item.id === user.agent!.market!.id)) list.unshift({ id: user.agent.market.id, name: user.agent.market.name });
+                return list.sort((a: { id: number; name: string }, b: { id: number; name: string }) => (a.id === user.agent!.marketId ? -1 : b.id === user.agent!.marketId ? 1 : a.name.localeCompare(b.name)));
+              })(),
             }
           : undefined,
       },

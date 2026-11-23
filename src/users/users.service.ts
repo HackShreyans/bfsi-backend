@@ -14,7 +14,7 @@ export class UsersService {
       include: {
         role: true,
         manager: { include: { branch: true } },
-        agent: { include: { market: true, manager: { include: { user: true, branch: true } } } },
+        agent: { include: { market: true, markets: { include: { market: true }, orderBy: { marketId: 'asc' } }, manager: { include: { user: true, branch: true } } } },
       },
     });
   }
@@ -25,7 +25,7 @@ export class UsersService {
       include: {
         role: true,
         manager: { include: { branch: true } },
-        agent: { include: { market: true, manager: { include: { user: true, branch: true } } } },
+        agent: { include: { market: true, markets: { include: { market: true }, orderBy: { marketId: 'asc' } }, manager: { include: { user: true, branch: true } } } },
       },
     });
   }

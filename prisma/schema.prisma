@@ -89,6 +89,7 @@ model Market {
   branchId          Int
   isActive          Boolean            @default(true)
   agents            Agent[]
+  agentMarkets      AgentMarket[]
   shopOwners        ShopOwner[]
   moneyTransactions MoneyTransaction[]
   dayCloses         DayClose[]
@@ -130,6 +131,8 @@ model Agent {
   managerId         Int
   market            Market?            @relation(fields: [marketId], references: [id], onDelete: SetNull)
   marketId          Int?
+  /// All markets this agent collects in (includes the primary marketId).
+  markets           AgentMarket[]
   isActive          Boolean            @default(true)
   moneyTransactions MoneyTransaction[]
   cashHandovers      AgentCashHandover[]
@@ -524,4 +527,16 @@ enum CashMovementType {
 enum AccountingVoucherStatus {
   POSTED
   REVERSED
+}
+
+model AgentMarket {
+  id        Int      @id @default(autoincrement())
+  agent     Agent    @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  agentId   Int
+  market    Market   @relation(fields: [marketId], references: [id], onDelete: Cascade)
+  marketId  Int
+  createdAt DateTime @default(now())
+
+  @@unique([agentId, marketId])
+  @@index([marketId])
 }

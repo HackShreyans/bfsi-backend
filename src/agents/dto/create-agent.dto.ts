@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsEmail, IsInt, IsNotEmpty, IsOptional, IsString, Min, MinLength } from 'class-validator';
+import { IsEmail, IsInt, IsNotEmpty, IsOptional, IsString, Min, MinLength, IsArray } from 'class-validator';
 
 export class CreateAgentDto {
   @ApiProperty({ example: 'Amit Collector' })
@@ -30,4 +30,11 @@ export class CreateAgentDto {
   @IsInt()
   @Min(1)
   marketId?: number;
+
+  @ApiPropertyOptional({ example: [1, 2], description: 'All markets this agent collects in. Replaces the current assignment.' })
+  @IsOptional()
+  @IsArray()
+  @IsInt({ each: true })
+  @Min(1, { each: true })
+  marketIds?: number[];
 }
