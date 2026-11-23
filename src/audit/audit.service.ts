@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../shared/prisma.service';
+import { startOfBusinessDay } from '../common/business-date';
 
 @Injectable()
 export class AuditService {
@@ -18,7 +19,7 @@ export class AuditService {
       const endDate = filters.endDate ? new Date(filters.endDate) : undefined;
       endDate?.setHours(23, 59, 59, 999);
       where.createdAt = {
-        ...(filters.startDate ? { gte: new Date(filters.startDate) } : {}),
+        ...(filters.startDate ? { gte: startOfBusinessDay(filters.startDate) } : {}),
         ...(endDate ? { lte: endDate } : {}),
       };
     }

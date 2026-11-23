@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../shared/prisma.service';
+import { assertNotFutureDate, startOfBusinessDay } from '../common/business-date';
 
 @Injectable()
 export class CashHandoversService {
@@ -47,7 +48,7 @@ export class CashHandoversService {
       const endDate = query.endDate ? new Date(query.endDate) : undefined;
       endDate?.setHours(23, 59, 59, 999);
       where.handoverDate = {
-        ...(query.startDate ? { gte: new Date(query.startDate) } : {}),
+        ...(query.startDate ? { gte: startOfBusinessDay(query.startDate) } : {}),
         ...(endDate ? { lte: endDate } : {}),
       };
     }
@@ -77,6 +78,7 @@ export class CashHandoversService {
   }
 
   async submit(body: { submittedAmount: number; handoverDate: string; notes?: string }, user: any) {
+    assertNotFutureDate(body.handoverDate, 'Handover date');
     const agent = await this.prisma.agent.findFirst({ where: { userId: user.id, isActive: true }, include: { user: true, market: true, manager: { include: { user: true } } } });
     if (!agent) throw new BadRequestException('Agent account is not active.');
     const { start, end } = this.dayRange(body.handoverDate);

@@ -20,6 +20,11 @@ export class ManagersService {
     if (existingUser && existingUser.role.name !== RoleName.MANAGER) {
       throw new ConflictException('Email already has a login');
     }
+    // Never overwrite an existing manager through "create": it would reset their
+    // password, branch and opening cash (the base of every historical cash figure).
+    if (existingUser?.manager) {
+      throw new ConflictException('A manager with this email already exists. Edit that manager instead.');
+    }
     if (!managerRole) throw new NotFoundException('Manager role not found');
 
     const password = await bcrypt.hash(dto.password, 12);

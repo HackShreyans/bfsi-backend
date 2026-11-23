@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../shared/prisma.service';
 import { CreateDailyExpenseDto } from './dto/create-daily-expense.dto';
 import { FilterDailyExpenseDto } from './dto/filter-daily-expense.dto';
-import { businessDateKey } from '../common/business-date';
+import { businessDateKey, assertNotFutureDate, startOfBusinessDay } from '../common/business-date';
 
 @Injectable()
 export class DailyExpensesService {
@@ -35,6 +35,7 @@ export class DailyExpensesService {
   }
 
   async create(dto: CreateDailyExpenseDto) {
+    assertNotFutureDate(dto.expenseDate, 'Expense date');
     const manager = await this.prisma.manager.findUnique({ where: { id: dto.managerId }, include: { branch: true } });
     if (!manager) throw new NotFoundException('Manager not found.');
     if (manager.branchId !== dto.branchId) throw new BadRequestException('Manager is not assigned to this branch.');
@@ -81,7 +82,7 @@ export class DailyExpensesService {
       const endDate = filters.endDate ? new Date(filters.endDate) : undefined;
       endDate?.setHours(23, 59, 59, 999);
       where.expenseDate = {
-        ...(filters.startDate ? { gte: new Date(filters.startDate) } : {}),
+        ...(filters.startDate ? { gte: startOfBusinessDay(filters.startDate) } : {}),
         ...(endDate ? { lte: endDate } : {}),
       };
     }

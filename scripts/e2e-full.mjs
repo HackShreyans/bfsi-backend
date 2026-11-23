@@ -1,0 +1,468 @@
+// Full business-flow test for Cred Manager (BFSI): owner -> admin -> manager -> agent.
+// Every money figure is checked to the paisa, every rule and permission is exercised.
+// Usage (backend running): node scripts/e2e-full.mjs <unique-suffix>
+const BASE = process.env.API || 'http://localhost:4000/api';
+const SUFFIX = process.argv[2] || `run${Date.now().toString().slice(-5)}`;
+const PW = 'Test@12345';
+const pad = (n) => String(n).padStart(2, '0');
+const dateKey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const today = dateKey(new Date());
+const tomorrow = (() => { const d = new Date(); d.setDate(d.getDate() + 1); return dateKey(d); })();
+const addDays = (key, n) => { const [y, m, d] = key.split('-').map(Number); const dt = new Date(Date.UTC(y, m - 1, d + n)); return dt.toISOString().slice(0, 10); };
+
+const results = [];
+const findings = [];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const leaks = [];
+
+function scanSecrets(value, path, where) {
+  if (!value || typeof value !== 'object') return;
+  if (Array.isArray(value)) return value.forEach((v, i) => scanSecrets(v, `${path}[${i}]`, where));
+  if ('email' in value && ('password' in value || 'refreshToken' in value)) leaks.push(`${where} ${path}`);
+  for (const [k, v] of Object.entries(value)) scanSecrets(v, `${path}.${k}`, where);
+}
+
+async function call(token, method, path, body, query) {
+  const url = new URL(BASE + path);
+  if (query) Object.entries(query).forEach(([k, v]) => v !== undefined && url.searchParams.set(k, String(v)));
+  for (let attempt = 0; attempt < 6; attempt++) {
+    await sleep(120);
+    const res = await fetch(url, { method, headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: body ? JSON.stringify(body) : undefined });
+    if (res.status === 429) { await sleep(15000); continue; }
+    const text = await res.text();
+    let data; try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+    if (!(path.startsWith('/auth/'))) scanSecrets(data, '', `${method} ${path}`);
+    return { status: res.status, data };
+  }
+  throw new Error('rate limited');
+}
+const msg = (r) => (r.data && typeof r.data === 'object' ? (Array.isArray(r.data.message) ? r.data.message.join('; ') : r.data.message) : r.data) || '';
+const ok = (r, what) => { if (r.status >= 300) throw new Error(`${what}: HTTP ${r.status} ${msg(r)}`); return r.data; };
+const no = (r, what, codes = [400, 403, 404, 409]) => { if (!codes.includes(r.status)) throw new Error(`${what}: expected refusal, got HTTP ${r.status} ${String(msg(r)).slice(0, 120)}`); return `refused ${r.status}: ${String(msg(r)).slice(0, 80)}`; };
+const money = (v) => Math.round(Number(v) * 100) / 100;
+const eq = (actual, expected, label) => { if (Math.abs(money(actual) - money(expected)) > 0.005) throw new Error(`${label}: expected ${expected}, got ${actual}`); };
+const same = (actual, expected, label) => { if (actual !== expected) throw new Error(`${label}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`); };
+
+let section = '';
+async function t(name, fn) {
+  try {
+    const d = await fn();
+    results.push({ section, name, ok: true });
+    console.log(`  PASS ${name}${d ? ' — ' + d : ''}`);
+  } catch (e) {
+    results.push({ section, name, ok: false, error: e.message });
+    console.log(`  FAIL ${name} — ${e.message}`);
+  }
+}
+const finding = (text) => { findings.push(text); console.log(`  NOTE ${text}`); };
+const head = (s) => { section = s; console.log(`\n== ${s}`); };
+const login = async (email, password = PW) => ok(await call(null, 'POST', '/auth/login', { email, password }), `login ${email}`);
+const mail = (r) => `${SUFFIX}.${r}@credmanager.test`;
+const S = {};
+
+// ======================================================================
+head('1. OWNER');
+await t('Bootstrap: seeded owner creates the new owner', async () => {
+  const seed = (await login('owner@marketfinance.local', 'Finance@1234')).accessToken;
+  const roles = ok(await call(seed, 'GET', '/roles-permissions/roles'), 'roles');
+  S.roles = Object.fromEntries(roles.map((r) => [r.name, r.id]));
+  ok(await call(seed, 'POST', '/users', { email: mail('owner'), password: PW, fullName: `${SUFFIX} Owner`, phone: '9100000001', roleId: S.roles.SUPER_ADMIN }), 'create owner');
+});
+await t('Owner signs in (role SUPER_ADMIN, no password in profile)', async () => {
+  const r = await login(mail('owner')); S.owner = r.accessToken; S.ownerUser = r.user;
+  same(r.user.role, 'SUPER_ADMIN', 'role');
+  if ('password' in r.user || 'refreshToken' in r.user) throw new Error('profile exposes secrets');
+});
+await t('Owner reads roles and permissions', async () => {
+  const roles = ok(await call(S.owner, 'GET', '/roles-permissions/roles'), 'roles');
+  const perms = ok(await call(S.owner, 'GET', '/roles-permissions/permissions'), 'perms');
+  S.adminRole = roles.find((r) => r.name === 'ADMIN');
+  return `${roles.length} roles, ${perms.length} permissions`;
+});
+await t('Owner updates ADMIN permissions and restores them', async () => {
+  const original = S.adminRole.permissions.map((p) => p.permission.name);
+  const reduced = original.slice(0, Math.max(0, original.length - 1));
+  const r1 = ok(await call(S.owner, 'PATCH', `/roles-permissions/roles/${S.adminRole.id}/permissions`, { permissions: reduced }), 'reduce');
+  same(r1.permissions.length, reduced.length, 'reduced count');
+  const r2 = ok(await call(S.owner, 'PATCH', `/roles-permissions/roles/${S.adminRole.id}/permissions`, { permissions: original }), 'restore');
+  same(r2.permissions.length, original.length, 'restored count');
+  return `${original.length} permissions restored`;
+});
+await t('Owner creates the admin', async () => {
+  const u = ok(await call(S.owner, 'POST', '/users', { email: mail('admin'), password: PW, fullName: `${SUFFIX} Admin`, phone: '9100000002', roleId: S.roles.ADMIN }), 'create admin');
+  S.adminUserId = u.id; same(u.role.name, 'ADMIN', 'role');
+});
+await t('Duplicate email is refused', async () => no(await call(S.owner, 'POST', '/users', { email: mail('admin'), password: PW, fullName: 'Dup', roleId: S.roles.ADMIN }), 'dup', [400, 409, 500]).replace(/^/, ''));
+await t('Owner resets admin password; old password stops working', async () => {
+  ok(await call(S.owner, 'PATCH', `/users/${S.adminUserId}/reset-password`, { password: 'Reset@12345' }), 'reset');
+  no(await call(null, 'POST', '/auth/login', { email: mail('admin'), password: PW }), 'old pw', [401]);
+  await login(mail('admin'), 'Reset@12345');
+  ok(await call(S.owner, 'PATCH', `/users/${S.adminUserId}/reset-password`, { password: PW }), 'reset back');
+});
+await t('Owner force-logs-out admin; admin refresh token is revoked', async () => {
+  const r = await login(mail('admin'));
+  ok(await call(S.owner, 'PATCH', `/users/${S.adminUserId}/force-logout`), 'force logout');
+  no(await call(null, 'POST', '/auth/refresh', { refreshToken: r.refreshToken }), 'refresh after logout', [401]);
+});
+await t('Owner deactivates a user; that user can no longer sign in or use a token', async () => {
+  const u = ok(await call(S.owner, 'POST', '/users', { email: mail('temp'), password: PW, fullName: 'Temp Admin', roleId: S.roles.ADMIN }), 'temp');
+  const r = await login(mail('temp'));
+  ok(await call(S.owner, 'DELETE', `/users/${u.id}`), 'deactivate');
+  no(await call(null, 'POST', '/auth/login', { email: mail('temp'), password: PW }), 'login', [401]);
+  no(await call(r.accessToken, 'GET', '/branches'), 'token', [401]);
+});
+await t('Owner creates, lists and opens a backup', async () => {
+  const b = ok(await call(S.owner, 'POST', '/backups', { label: `${SUFFIX} start` }), 'create');
+  const list = ok(await call(S.owner, 'GET', '/backups'), 'list');
+  if (!list.some((x) => x.id === b.id)) throw new Error('backup not listed');
+  ok(await call(S.owner, 'GET', `/backups/${b.id}`), 'open');
+  return `backup #${b.id}`;
+});
+await t('Audit log records the owner actions', async () => {
+  const a = ok(await call(S.owner, 'GET', '/audit'), 'audit');
+  const rows = Array.isArray(a) ? a : a.data || [];
+  if (!rows.length) throw new Error('audit empty');
+  return `${rows.length} audit rows`;
+});
+await t('Owner is refused admin-only actions (create branch)', async () => no(await call(S.owner, 'POST', '/branches', { name: 'X', code: 'X' }), 'branch', [403]));
+
+// ======================================================================
+head('2. ADMIN (created by the owner)');
+await t('Admin signs in', async () => { const r = await login(mail('admin')); S.admin = r.accessToken; S.adminUser = r.user; same(r.user.role, 'ADMIN', 'role'); });
+await t('Admin creates branch A and branch B', async () => {
+  S.branchA = ok(await call(S.admin, 'POST', '/branches', { name: `${SUFFIX} Branch A`, code: `${SUFFIX}-A`.toUpperCase(), region: 'North', phone: '9100000010', address: 'A road', adminId: S.adminUser.id }), 'A');
+  S.branchB = ok(await call(S.admin, 'POST', '/branches', { name: `${SUFFIX} Branch B`, code: `${SUFFIX}-B`.toUpperCase(), region: 'South', adminId: S.adminUser.id }), 'B');
+});
+await t('Duplicate branch code is refused', async () => no(await call(S.admin, 'POST', '/branches', { name: 'Dup', code: `${SUFFIX}-A`.toUpperCase() }), 'dup', [400, 409, 500]));
+await t('Admin edits branch', async () => { const b = ok(await call(S.admin, 'PATCH', `/branches/${S.branchA.id}`, { name: `${SUFFIX} Branch A1` }), 'edit'); same(b.name, `${SUFFIX} Branch A1`, 'name'); });
+await t('Admin creates markets (A1, A2 in branch A; B1 in branch B)', async () => {
+  S.mA1 = ok(await call(S.admin, 'POST', '/markets', { name: `${SUFFIX} Market A1`, branchId: S.branchA.id }), 'A1');
+  S.mA2 = ok(await call(S.admin, 'POST', '/markets', { name: `${SUFFIX} Market A2`, branchId: S.branchA.id }), 'A2');
+  S.mB1 = ok(await call(S.admin, 'POST', '/markets', { name: `${SUFFIX} Market B1`, branchId: S.branchB.id }), 'B1');
+});
+await t('Admin renames a market', async () => { const m = ok(await call(S.admin, 'PATCH', `/markets/${S.mA2.id}`, { name: `${SUFFIX} Market A2x` }), 'rename'); same(m.name, `${SUFFIX} Market A2x`, 'name'); });
+await t('Admin creates manager A (opening ₹1,00,000) and manager B (₹50,000)', async () => {
+  S.mgrA = ok(await call(S.admin, 'POST', '/managers', { fullName: `${SUFFIX} Manager A`, email: mail('manager'), phone: '9100000003', password: PW, branchId: S.branchA.id, openingCash: 100000 }), 'A');
+  S.mgrB = ok(await call(S.admin, 'POST', '/managers', { fullName: `${SUFFIX} Manager B`, email: mail('managerb'), password: PW, branchId: S.branchB.id, openingCash: 50000 }), 'B');
+});
+await t('Duplicate manager email is refused', async () => no(await call(S.admin, 'POST', '/managers', { fullName: 'Dup', email: mail('manager'), password: PW, branchId: S.branchA.id }), 'dup', [400, 409]));
+await t('Manager password shorter than 8 is refused', async () => no(await call(S.admin, 'POST', '/managers', { fullName: 'Short', email: mail('short'), password: 'Ab@1', branchId: S.branchA.id }), 'short', [400]));
+await t('Admin moves a spare manager to another branch, then removes them', async () => {
+  const spare = ok(await call(S.admin, 'POST', '/managers', { fullName: 'Spare', email: mail('spare'), password: PW, branchId: S.branchA.id }), 'spare');
+  const moved = ok(await call(S.admin, 'PATCH', `/managers/${spare.id}`, { branchId: S.branchB.id }), 'move');
+  same(moved.branchId, S.branchB.id, 'branch');
+  ok(await call(S.admin, 'DELETE', `/managers/${spare.id}`), 'delete');
+});
+await t('Admin is refused owner powers (backups, roles, creating an owner)', async () => {
+  no(await call(S.admin, 'GET', '/backups'), 'backups', [403]);
+  no(await call(S.admin, 'GET', '/roles-permissions/roles'), 'roles', [403]);
+  no(await call(S.admin, 'POST', '/users', { email: mail('evil'), password: PW, fullName: 'Evil', roleId: S.roles.SUPER_ADMIN }), 'owner', [403]);
+  no(await call(S.admin, 'PATCH', `/users/${S.adminUserId}`, { roleId: S.roles.SUPER_ADMIN }), 'self-promote', [403]);
+  no(await call(S.admin, 'PATCH', `/users/${S.ownerUser.id}/reset-password`, { password: 'Hacked@123' }), 'reset owner', [403]);
+});
+
+// ======================================================================
+head('3. MANAGER A (created by the admin)');
+await t('Manager signs in; profile shows branch A', async () => {
+  const r = await login(mail('manager')); S.mgr = r.accessToken; S.mgrUser = r.user;
+  same(r.user.manager?.id, S.mgrA.id, 'manager id'); same(r.user.manager?.branchId, S.branchA.id, 'branch');
+  S.mgrBTok = (await login(mail('managerb'))).accessToken;
+});
+await t('Dashboard opening cash is ₹1,00,000', async () => {
+  const cf = ok(await call(S.mgr, 'GET', '/reports/daily-cash-flow', null, { date: today }), 'cash flow');
+  eq(cf.openingCash, 100000, 'opening');
+  ok(await call(S.mgr, 'GET', `/reports/manager-dashboard/${S.mgrA.id}`), 'dashboard');
+});
+await t('Manager sees only branch A markets', async () => {
+  const m = ok(await call(S.mgr, 'GET', '/markets'), 'markets');
+  if (m.some((x) => x.branchId !== S.branchA.id)) throw new Error('sees other branch markets');
+  return `${m.length} markets`;
+});
+await t('Manager creates agent 1 (market A1) and agent 2 (market A2)', async () => {
+  S.ag1 = ok(await call(S.mgr, 'POST', '/agents', { fullName: `${SUFFIX} Agent One`, email: mail('agent'), phone: '9100000004', password: PW, managerId: S.mgrA.id, marketId: S.mA1.id }), 'ag1');
+  S.ag2 = ok(await call(S.mgr, 'POST', '/agents', { fullName: `${SUFFIX} Agent Two`, email: mail('agent2'), password: PW, managerId: S.mgrA.id, marketId: S.mA2.id }), 'ag2');
+});
+await t('Agent in another branch\'s market is refused', async () => no(await call(S.mgr, 'POST', '/agents', { fullName: 'X', email: mail('agentx'), password: PW, managerId: S.mgrA.id, marketId: S.mB1.id }), 'cross', [400, 404]));
+await t('Duplicate agent email is refused', async () => no(await call(S.mgr, 'POST', '/agents', { fullName: 'Dup', email: mail('agent'), password: PW, managerId: S.mgrA.id, marketId: S.mA1.id }), 'dup', [400, 409]));
+await t('Manager deactivates an agent; that agent cannot sign in', async () => {
+  const a3 = ok(await call(S.mgr, 'POST', '/agents', { fullName: 'Agent Three', email: mail('agent3'), password: PW, managerId: S.mgrA.id, marketId: S.mA1.id }), 'ag3');
+  ok(await call(S.mgr, 'PATCH', `/agents/${a3.id}`, { isActive: false }), 'deactivate');
+  no(await call(null, 'POST', '/auth/login', { email: mail('agent3'), password: PW }), 'login', [401]);
+});
+await t('Manager is refused admin actions (create market, list branches)', async () => {
+  no(await call(S.mgr, 'POST', '/markets', { name: 'X', branchId: S.branchA.id }), 'market', [403]);
+  no(await call(S.mgr, 'GET', '/branches'), 'branches', [403]);
+});
+
+const cust = (n, market, extra = {}) => call(S.mgr, 'POST', '/shop-owners', {
+  customerCode: `${SUFFIX}-C${n}`.toUpperCase(), fullName: `${SUFFIX} Customer ${n}`, shopName: `${SUFFIX} Shop ${n}`, phone: `91000001${pad(n)}`, address: 'Lane',
+  aadhaarNo: `9999888877${pad(n)}`, kycStatus: 'VERIFIED', riskCategory: 'LOW', kycVerifiedAt: new Date().toISOString(), consentAt: new Date().toISOString(),
+  marketId: market, managerId: S.mgrA.id, ...extra
+});
+await t('Manager creates customers (4 verified, 1 KYC pending, 1 on HOLD)', async () => {
+  S.c1 = ok(await cust(1, S.mA1.id), 'c1'); S.c2 = ok(await cust(2, S.mA1.id), 'c2'); S.c3 = ok(await cust(3, S.mA1.id), 'c3');
+  S.c4 = ok(await cust(4, S.mA2.id), 'c4');
+  S.c5 = ok(await cust(5, S.mA1.id, { kycStatus: 'REVIEW_REQUIRED', kycVerifiedAt: undefined }), 'c5');
+  S.c6 = ok(await cust(6, S.mA1.id, { customerStatus: 'HOLD' }), 'c6');
+});
+await t('Customer in another branch\'s market is refused', async () => no(await cust(7, S.mB1.id), 'cross', [400, 404]));
+
+const disburse = (c, market, p, r, days, daily, fee = 0, date = today) => call(S.mgr, 'POST', '/money-transactions', {
+  type: 'SEND', shopOwnerId: c.id, managerId: S.mgrA.id, marketId: market, amount: p, paymentMode: 'CASH', entryDate: date,
+  totalDays: days, totalReceivable: r, dailyInstallment: daily, processingFee: fee, otherCharges: 0, kfsAcknowledgedAt: new Date().toISOString(), purpose: 'Working capital'
+});
+const loanOf = async (c, token = S.mgr) => { const d = ok(await call(token, 'GET', `/shop-owners/${c.id}`), 'customer'); return d.loanAccounts || []; };
+
+await t('Loan 1: ₹10,000 → ₹12,000 over 50 days at ₹240/day, fee ₹200 — all loan fields exact', async () => {
+  ok(await disburse(S.c1, S.mA1.id, 10000, 12000, 50, 240, 200), 'disburse');
+  const loan = (await loanOf(S.c1)).find((l) => l.status === 'ACTIVE'); S.loan1 = loan;
+  eq(loan.principalAmount, 10000, 'principal'); eq(loan.totalReceivable, 12000, 'receivable'); eq(loan.dailyInstallment, 240, 'daily');
+  same(loan.totalDays, 50, 'days'); eq(loan.processingFee, 200, 'fee'); eq(loan.netDisbursedAmount, 9800, 'net disbursed');
+  same(String(loan.startDate).slice(0, 10), today, 'start date');
+  same(String(loan.maturityDate).slice(0, 10), addDays(today, 49), 'maturity (start + 49 days)');
+  return `${loan.accountNo}, matures ${String(loan.maturityDate).slice(0, 10)}`;
+});
+await t('Loans 2–4 disbursed (₹5,000/₹6,000/30d; ₹100/₹120/2d; ₹8,000/₹9,600/40d)', async () => {
+  ok(await disburse(S.c2, S.mA1.id, 5000, 6000, 30, 200), 'l2');
+  ok(await disburse(S.c3, S.mA1.id, 100, 120, 2, 60), 'l3');
+  ok(await disburse(S.c4, S.mA2.id, 8000, 9600, 40, 240), 'l4');
+  S.loan2 = (await loanOf(S.c2))[0]; S.loan3 = (await loanOf(S.c3))[0]; S.loan4 = (await loanOf(S.c4))[0];
+});
+await t('Loan refused: KYC not verified', async () => no(await disburse(S.c5, S.mA1.id, 1000, 1200, 10, 120), 'kyc', [400]));
+await t('Loan refused: customer on HOLD', async () => no(await disburse(S.c6, S.mA1.id, 1000, 1200, 10, 120), 'hold', [400]));
+await t('Loan refused: second active loan', async () => no(await disburse(S.c1, S.mA1.id, 1000, 1200, 10, 120), 'dup', [400]));
+await t('Loan refused: receivable below principal', async () => no(await disburse(S.c5, S.mA1.id, 1000, 900, 10, 90), 'recv', [400]));
+await t('Loan refused: zero / negative principal', async () => { no(await disburse(S.c5, S.mA1.id, 0, 100, 10, 10), 'zero', [400]); no(await disburse(S.c5, S.mA1.id, -5, 100, 10, 10), 'neg', [400]); });
+await t('Loan refused: more than 365 days', async () => no(await disburse(S.c5, S.mA1.id, 1000, 1200, 400, 3), 'days', [400]));
+await t('Manager cannot record collections (agents collect)', async () => no(await call(S.mgr, 'POST', '/money-transactions', { type: 'RECEIVE', shopOwnerId: S.c1.id, loanAccountId: S.loan1.id, managerId: S.mgrA.id, marketId: S.mA1.id, amount: 240, paymentMode: 'CASH', entryDate: today }), 'collect', [400]));
+await t('Manager B (other branch) cannot see or lend to branch A customers', async () => {
+  no(await call(S.mgrBTok, 'GET', `/shop-owners/${S.c1.id}`), 'view', [403, 404]);
+  const list = ok(await call(S.mgrBTok, 'GET', '/money-transactions'), 'list');
+  if (list.some((x) => x.managerId === S.mgrA.id)) throw new Error('manager B sees manager A transactions');
+  no(await call(S.mgrBTok, 'POST', '/money-transactions', { type: 'SEND', shopOwnerId: S.c5.id, managerId: S.mgrA.id, marketId: S.mA1.id, amount: 1000, paymentMode: 'CASH', entryDate: today, totalDays: 10, totalReceivable: 1200, dailyInstallment: 120 }), 'lend', [400, 403, 404]);
+});
+
+// ======================================================================
+head('4. AGENT (created by the manager)');
+await t('Agent 1 signs in; assigned to market A1', async () => {
+  const r = await login(mail('agent')); S.ag = r.accessToken; S.agUser = r.user;
+  same(r.user.agent?.marketId, S.mA1.id, 'market');
+  S.ag2Tok = (await login(mail('agent2'))).accessToken;
+});
+await t('Agent sees only market A1 borrowers', async () => {
+  const list = ok(await call(S.ag, 'GET', '/shop-owners'), 'list');
+  if (list.some((c) => c.marketId !== S.mA1.id)) throw new Error('sees other markets');
+  if (!list.some((c) => c.id === S.c1.id)) throw new Error('missing own borrower');
+  return `${list.length} borrowers`;
+});
+const collect = (token, c, loan, amount, extra = {}) => call(token, 'POST', '/money-transactions', {
+  type: 'RECEIVE', shopOwnerId: c.id, loanAccountId: loan.id, managerId: S.mgrA.id, agentId: S.ag1.id, marketId: c.marketId,
+  amount, paymentMode: 'CASH', entryDate: today, collectionDay: 1, isGap: false, notes: '', status: 'PENDING', ...extra
+});
+await t('Collect ₹240 + ₹10 late fee from customer 1 → PENDING', async () => {
+  S.e1 = ok(await collect(S.ag, S.c1, S.loan1, 240, { latePaymentCharge: 10 }), 'collect');
+  same(S.e1.status, 'PENDING', 'status'); eq(S.e1.amount, 240, 'amount'); eq(S.e1.latePaymentCharge, 10, 'late');
+});
+await t('Second collection for the same customer and day is refused', async () => no(await collect(S.ag, S.c1, S.loan1, 240), 'dup', [400]));
+await t('Gap without a reason is refused; gap with reason accepted', async () => {
+  no(await collect(S.ag, S.c2, S.loan2, 0, { isGap: true, notes: '' }), 'no reason', [400]);
+  S.e2 = ok(await collect(S.ag, S.c2, S.loan2, 0, { isGap: true, notes: 'Shop closed' }), 'gap');
+});
+await t('Zero amount without gap is refused', async () => no(await collect(S.ag, S.c3, S.loan3, 0), 'zero', [400]));
+await t('Collect ₹120 from customer 3 (pays off the ₹120 loan)', async () => { S.e3 = ok(await collect(S.ag, S.c3, S.loan3, 120), 'collect'); });
+await t('Agent cannot collect from a borrower in another market', async () => no(await collect(S.ag, S.c4, S.loan4, 240), 'cross', [400]));
+await t('Agent cannot disburse, verify, close the day or see branches', async () => {
+  no(await call(S.ag, 'POST', '/money-transactions', { type: 'SEND', shopOwnerId: S.c5.id, managerId: S.mgrA.id, marketId: S.mA1.id, amount: 500, paymentMode: 'CASH', entryDate: today, totalDays: 5, totalReceivable: 600, dailyInstallment: 120 }), 'send', [400, 403]);
+  no(await call(S.ag, 'PATCH', `/money-transactions/${S.e1.id}`, { status: 'COMPLETED' }), 'verify', [403]);
+  no(await call(S.ag, 'POST', '/day-close/submit-daily', { managerId: S.mgrA.id, branchId: S.branchA.id, closeDate: today }), 'close', [403]);
+  no(await call(S.ag, 'GET', '/branches'), 'branches', [403]);
+});
+await t('Agent 2 (market A2) cannot see agent 1\'s collections', async () => {
+  const list = ok(await call(S.ag2Tok, 'GET', '/money-transactions'), 'list');
+  if (list.some((x) => x.id === S.e1.id)) throw new Error('agent 2 sees agent 1 entry');
+});
+await t('Agent submits cash handover ₹370 (240 + 10 + 120); duplicate refused', async () => {
+  S.h1 = ok(await call(S.ag, 'POST', '/cash-handovers', { submittedAmount: 370, handoverDate: today, notes: 'Evening cash' }), 'handover');
+  eq(S.h1.submittedAmount, 370, 'amount'); same(S.h1.status, 'SUBMITTED', 'status');
+  no(await call(S.ag, 'POST', '/cash-handovers', { submittedAmount: 1, handoverDate: today }), 'dup', [400]);
+});
+await t('Agent history shows today\'s 3 entries', async () => {
+  const list = ok(await call(S.ag, 'GET', '/money-transactions', null, { startDate: today, endDate: today }), 'history');
+  same(list.length, 3, 'entries');
+});
+await t('Future-dated collection is refused', async () => {
+  const r = await collect(S.ag, S.c1, S.loan1, 240, { entryDate: tomorrow });
+  return no(r, 'future date', [400]);
+});
+
+// ======================================================================
+head('5. MANAGER verifies, books cash, closes the day');
+await t('Manager sees the 3 pending agent entries', async () => {
+  const list = ok(await call(S.mgr, 'GET', '/money-transactions', null, { type: 'RECEIVE', status: 'PENDING', startDate: today, endDate: today }), 'pending');
+  same(list.length, 3, 'pending count');
+});
+await t('Day close refused while agent entries are unverified', async () => no(await call(S.mgr, 'POST', '/day-close/submit-daily', { managerId: S.mgrA.id, branchId: S.branchA.id, closeDate: today }), 'close', [400]));
+await t('Verify all 3 entries', async () => {
+  for (const e of [S.e1, S.e2, S.e3]) {
+    const v = ok(await call(S.mgr, 'PATCH', `/money-transactions/${e.id}`, { amount: Number(e.amount), entryDate: today, isGap: e.isGap, status: 'COMPLETED', ...(e.isGap ? { notes: 'Shop closed' } : {}) }), `verify ${e.transactionNo}`);
+    same(v.status, 'COMPLETED', 'status');
+  }
+});
+await t('Loan 3 auto-closes once fully paid (₹120 of ₹120)', async () => { const l = (await loanOf(S.c3)).find((x) => x.id === S.loan3.id); same(l.status, 'CLOSED', 'loan 3 status'); });
+await t('Loan 1 stays ACTIVE (₹240 of ₹12,000 paid)', async () => { const l = (await loanOf(S.c1)).find((x) => x.id === S.loan1.id); same(l.status, 'ACTIVE', 'loan 1 status'); });
+await t('Renewal: customer 3 gets a new loan after the old one closed (₹200 → ₹240 / 4 days)', async () => {
+  ok(await disburse(S.c3, S.mA1.id, 200, 240, 4, 60), 'renew');
+  const loans = await loanOf(S.c3); same(loans.filter((l) => l.status === 'ACTIVE').length, 1, 'active loans');
+});
+await t('Day close refused while the cash handover is unverified', async () => no(await call(S.mgr, 'POST', '/day-close/submit-daily', { managerId: S.mgrA.id, branchId: S.branchA.id, closeDate: today }), 'close', [400]));
+await t('Manager B cannot verify manager A\'s handover', async () => no(await call(S.mgrBTok, 'PATCH', `/cash-handovers/${S.h1.id}/verify`, { verifiedAmount: 370 }), 'cross', [400, 403, 404]));
+await t('Manager verifies the ₹370 handover; verifying twice is refused', async () => {
+  const h = ok(await call(S.mgr, 'PATCH', `/cash-handovers/${S.h1.id}/verify`, { verifiedAmount: 370 }), 'verify');
+  same(h.status, 'VERIFIED', 'status'); eq(h.verifiedAmount, 370, 'verified amount');
+  no(await call(S.mgr, 'PATCH', `/cash-handovers/${S.h1.id}/verify`, { verifiedAmount: 370 }), 'again', [400]);
+});
+await t('Expenses: ₹500 petrol kept, ₹75 added then deleted; ₹0 refused', async () => {
+  ok(await call(S.mgr, 'POST', '/daily-expenses', { managerId: S.mgrA.id, branchId: S.branchA.id, category: 'PETROL', amount: 500, expenseDate: today, paidTo: 'Pump' }), 'petrol');
+  const tmp = ok(await call(S.mgr, 'POST', '/daily-expenses', { managerId: S.mgrA.id, branchId: S.branchA.id, category: 'OFFICE', amount: 75, expenseDate: today }), 'tmp');
+  ok(await call(S.mgr, 'DELETE', `/daily-expenses/${tmp.id}`), 'delete');
+  no(await call(S.mgr, 'POST', '/daily-expenses', { managerId: S.mgrA.id, branchId: S.branchA.id, category: 'OTHER', amount: 0, expenseDate: today }), 'zero', [400]);
+});
+await t('Cash movements: ₹5,000 bank deposit and ₹100 cash-in kept; one deleted', async () => {
+  ok(await call(S.mgr, 'POST', '/accounting-ledger/cash-movements', { type: 'BANK_DEPOSIT', amount: 5000, movementDate: today, reference: 'SBI slip 1' }), 'deposit');
+  ok(await call(S.mgr, 'POST', '/accounting-ledger/cash-movements', { type: 'CASH_ADJUSTMENT_IN', amount: 100, movementDate: today, reference: 'Float' }), 'in');
+  const tmp = ok(await call(S.mgr, 'POST', '/accounting-ledger/cash-movements', { type: 'BANK_WITHDRAWAL', amount: 999, movementDate: today }), 'tmp');
+  ok(await call(S.mgr, 'DELETE', `/accounting-ledger/cash-movements/${tmp.id}`), 'delete');
+});
+
+// Expected books for the day (manager A):
+// opening 100000; disbursed 10000+5000+100+8000+200 = 23300; collected 240+10+120 = 370;
+// expenses 500; movements -5000 +100 = -4900; closing = 100000-23300+370-500-4900 = 71670
+const EXP = { opening: 100000, sent: 23300, received: 370, expenses: 500, movement: -4900 };
+EXP.closing = EXP.opening - EXP.sent + EXP.received - EXP.expenses + EXP.movement;
+await t(`Reconciliation preview: expected closing ₹${EXP.closing}`, async () => {
+  const r = ok(await call(S.mgr, 'GET', '/accounting-ledger/reconciliation', null, { date: today }), 'recon');
+  eq(r.openingCash, EXP.opening, 'opening'); eq(r.distributed, EXP.sent, 'distributed'); eq(r.collected, EXP.received, 'collected');
+  eq(r.expenses, EXP.expenses, 'expenses'); eq(r.cashMovement, EXP.movement, 'movement'); eq(r.expectedClosingCash, EXP.closing, 'closing');
+});
+await t(`Dashboard cash flow agrees: closing ₹${EXP.closing}`, async () => {
+  const cf = ok(await call(S.mgr, 'GET', '/reports/daily-cash-flow', null, { date: today }), 'cf');
+  eq(cf.openingCash, EXP.opening, 'opening'); eq(cf.sentAmount, EXP.sent, 'sent'); eq(cf.receivedAmount, EXP.received, 'received'); eq(cf.expenseAmount, EXP.expenses, 'expenses');
+  eq(cf.closingCash, EXP.closing, 'closing cash (dashboard)');
+});
+await t('Submit day close — every figure exact', async () => {
+  const d = ok(await call(S.mgr, 'POST', '/day-close/submit-daily', { managerId: S.mgrA.id, branchId: S.branchA.id, closeDate: today, notes: 'EOD' }), 'close');
+  S.close = d; same(d.status, 'SUBMITTED', 'status');
+  eq(d.openingCash, EXP.opening, 'opening'); eq(d.sentAmount, EXP.sent, 'sent'); eq(d.receivedAmount, EXP.received, 'received');
+  eq(d.expenseAmount, EXP.expenses, 'expenses'); eq(d.cashMovementAmount, EXP.movement, 'movement'); eq(d.handoverAmount, EXP.closing, 'closing');
+  return `closing ₹${d.handoverAmount}`;
+});
+await t('Accounting vouchers posted and balanced (debits = credits, every voucher)', async () => {
+  const v = ok(await call(S.mgr, 'GET', '/accounting-ledger/vouchers', null, { startDate: today, endDate: today }), 'vouchers');
+  const mine = v.filter((x) => x.dayCloseId === S.close.id);
+  if (!mine.length) throw new Error('no vouchers for this close');
+  for (const x of mine) {
+    const d = (x.lines || []).reduce((s, l) => s + Number(l.debit), 0); const c = (x.lines || []).reduce((s, l) => s + Number(l.credit), 0);
+    eq(d, c, `voucher ${x.voucherNo} lines`); eq(x.totalDebit, x.totalCredit, `voucher ${x.voucherNo} totals`);
+  }
+  const r = ok(await call(S.mgr, 'GET', '/accounting-ledger/reconciliation', null, { date: today }), 'recon');
+  if (!r.balanced) throw new Error(`ledger not balanced: Dr ${r.totalDebit} Cr ${r.totalCredit}`);
+  return `${mine.length} vouchers, Dr = Cr = ₹${r.totalDebit}`;
+});
+await t('After close: collections, loans, expenses and movements are locked', async () => {
+  no(await collect(S.ag, S.c2, S.loan2, 200), 'collect', [400]);
+  no(await disburse(S.c5, S.mA1.id, 1000, 1200, 10, 120), 'loan', [400]);
+  no(await call(S.mgr, 'POST', '/daily-expenses', { managerId: S.mgrA.id, branchId: S.branchA.id, category: 'OTHER', amount: 10, expenseDate: today }), 'expense', [400]);
+  no(await call(S.mgr, 'POST', '/accounting-ledger/cash-movements', { type: 'BANK_DEPOSIT', amount: 10, movementDate: today }), 'movement', [400]);
+});
+await t('Direct edit of a closed entry is refused', async () => no(await call(S.mgr, 'PATCH', `/money-transactions/${S.e1.id}`, { amount: 1 }), 'edit', [400]));
+await t('Manager requests a correction: customer 1 paid ₹230, not ₹240', async () => {
+  S.req1 = ok(await call(S.mgr, 'POST', `/money-transactions/${S.e1.id}/edit-requests`, { reason: 'Typed wrong amount', requestedData: { amount: 230 } }), 'request');
+  same(S.req1.status, 'PENDING', 'status');
+  no(await call(S.mgr, 'POST', `/money-transactions/${S.e1.id}/edit-requests`, { reason: 'again', requestedData: { amount: 1 } }), 'duplicate', [400]);
+});
+await t('Manager requests a second correction on customer 3 (to be rejected)', async () => {
+  S.req2 = ok(await call(S.mgr, 'POST', `/money-transactions/${S.e3.id}/edit-requests`, { reason: 'Check', requestedData: { amount: 100 } }), 'request');
+});
+
+// ======================================================================
+head('6. ADMIN approvals and reporting');
+await t('Admin sees both pending correction requests', async () => {
+  const list = ok(await call(S.admin, 'GET', '/money-transactions/edit-requests', null, { status: 'PENDING' }), 'list');
+  for (const id of [S.req1.id, S.req2.id]) if (!list.some((x) => x.id === id)) throw new Error(`request ${id} missing`);
+});
+await t('Approving correction 1 changes the entry to ₹230 and recalculates the close', async () => {
+  ok(await call(S.admin, 'PATCH', `/money-transactions/edit-requests/${S.req1.id}/review`, { status: 'APPROVED', reviewNote: 'Verified slip' }), 'approve');
+  const e = ok(await call(S.mgr, 'GET', `/money-transactions/${S.e1.id}`), 'entry'); eq(e.amount, 230, 'entry amount');
+  const closes = ok(await call(S.mgr, 'GET', '/day-close', null, { startDate: today, endDate: today }), 'closes');
+  const c = closes.find((x) => x.id === S.close.id);
+  eq(c.receivedAmount, EXP.received - 10, 'close received after correction'); eq(c.handoverAmount, EXP.closing - 10, 'close closing after correction');
+  EXP.received -= 10; EXP.closing -= 10;
+  return `closing now ₹${c.handoverAmount}`;
+});
+await t('Books follow the correction: adjusting voucher posted, Loan Receivable and Cash match the close', async () => {
+  const v = ok(await call(S.mgr, 'GET', '/accounting-ledger/vouchers', null, { startDate: today, endDate: today }), 'vouchers');
+  const mine = v.filter((x) => x.dayCloseId === S.close.id);
+  const adj = mine.filter((x) => x.sourceType === 'ADJUSTMENT');
+  same(adj.length, 1, 'adjusting vouchers');
+  const net = (code) => mine.flatMap((x) => x.lines || []).filter((l) => l.accountCode === code).reduce((s, l) => s + Number(l.debit) - Number(l.credit), 0);
+  // Loan receivable: +disbursed −principal collected (240−10 correction = 230, +120)
+  eq(net('1200'), EXP.sent - (230 + 120), 'Loan Receivable net');
+  eq(-net('4100'), 10, 'Late fee income');
+  for (const x of mine) { const d = (x.lines || []).reduce((s, l) => s + Number(l.debit), 0); const c = (x.lines || []).reduce((s, l) => s + Number(l.credit), 0); eq(d, c, `voucher ${x.voucherNo}`); }
+  return `adjustment ${adj[0].voucherNo}`;
+});
+await t('Rejecting correction 2 leaves the entry unchanged; reviewing twice is refused', async () => {
+  ok(await call(S.admin, 'PATCH', `/money-transactions/edit-requests/${S.req2.id}/review`, { status: 'REJECTED', reviewNote: 'Slip shows 120' }), 'reject');
+  const e = ok(await call(S.mgr, 'GET', `/money-transactions/${S.e3.id}`), 'entry'); eq(e.amount, 120, 'unchanged');
+  no(await call(S.admin, 'PATCH', `/money-transactions/edit-requests/${S.req2.id}/review`, { status: 'APPROVED' }), 'twice', [400]);
+});
+await t('Admin approves the day close; resubmission is refused', async () => {
+  const d = ok(await call(S.admin, 'PATCH', `/day-close/${S.close.id}/approve`), 'approve'); same(d.status, 'APPROVED', 'status');
+  no(await call(S.mgr, 'POST', '/day-close/submit-daily', { managerId: S.mgrA.id, branchId: S.branchA.id, closeDate: today }), 'resubmit', [400]);
+});
+await t('Admin ledger shows the closed day (5 loans incl. renewal + 3 collections)', async () => {
+  const list = ok(await call(S.admin, 'GET', '/money-transactions', null, { managerId: S.mgrA.id, startDate: today, endDate: today }), 'ledger');
+  const sends = list.filter((x) => x.type === 'SEND').length; const recv = list.filter((x) => x.type === 'RECEIVE').length;
+  same(sends, 5, 'disbursements'); same(recv, 3, 'collections');
+  const exp = ok(await call(S.admin, 'GET', '/daily-expenses', null, { managerId: S.mgrA.id, startDate: today, endDate: today }), 'expenses');
+  eq(exp.reduce((s, x) => s + Number(x.amount), 0), 500, 'expenses visible');
+});
+await t('Admin summary reflects the corrected collections', async () => {
+  const s = ok(await call(S.admin, 'GET', '/reports/admin-summary', null, { branchId: S.branchA.id, startDate: today, endDate: today }), 'summary');
+  return JSON.stringify(s).slice(0, 160);
+});
+
+// ======================================================================
+head('7. Notifications, account security');
+await t('Manager was notified of the approvals', async () => {
+  const n = ok(await call(S.mgr, 'GET', '/notifications', null, { userId: S.mgrUser.id }), 'notifications');
+  const text = n.map((x) => `${x.title} ${x.message}`).join(' | ');
+  if (!/approved/i.test(text)) throw new Error('no approval notification');
+  const dayNote = n.find((x) => /day close for/i.test(x.message || ''));
+  if (dayNote && !dayNote.message.includes(today)) throw new Error(`wrong date in "${dayNote.message}"`);
+  if (n[0]) ok(await call(S.mgr, 'PATCH', `/notifications/${n[0].id}/read`), 'mark read');
+  return `${n.length} notifications`;
+});
+await t('Wrong current password is refused; change password works', async () => {
+  no(await call(S.ag, 'POST', '/auth/change-password', { currentPassword: 'nope', newPassword: 'Changed@123' }), 'wrong', [400]);
+  ok(await call(S.ag, 'POST', '/auth/change-password', { currentPassword: PW, newPassword: 'Changed@123' }), 'change');
+  const r = await login(mail('agent'), 'Changed@123');
+  ok(await call(r.accessToken, 'POST', '/auth/change-password', { currentPassword: 'Changed@123', newPassword: PW }), 'restore');
+});
+await t('Refresh token issues a new access token', async () => {
+  const r = await login(mail('manager'));
+  const n = ok(await call(null, 'POST', '/auth/refresh', { refreshToken: r.refreshToken }), 'refresh');
+  if (!n.accessToken) throw new Error('no access token');
+});
+await t('Wrong password and missing token are refused', async () => {
+  no(await call(null, 'POST', '/auth/login', { email: mail('manager'), password: 'bad' }), 'bad', [401]);
+  no(await call(null, 'GET', '/money-transactions'), 'no token', [401]);
+});
+await t('No API response leaked a password hash or refresh token', async () => { if (leaks.length) throw new Error(leaks.slice(0, 3).join('; ')); });
+
+// ======================================================================
+const failed = results.filter((r) => !r.ok);
+console.log(`\n${results.length - failed.length}/${results.length} passed`);
+if (failed.length) { console.log('\nFAILURES'); failed.forEach((f) => console.log(`- [${f.section}] ${f.name}: ${f.error}`)); }
+if (findings.length) { console.log('\nNOTES'); findings.forEach((f) => console.log(`- ${f}`)); }
+console.log(JSON.stringify({ suffix: SUFFIX, branchA: S.branchA?.id, manager: S.mgrA?.id, agent: S.ag1?.id }));

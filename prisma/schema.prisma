@@ -395,7 +395,7 @@ model AuditLog {
   userId    Int?
   action    String
   resource  String
-  detail    String?
+  detail    String?  @db.Text
   ipAddress String?
   userAgent String?
   createdAt DateTime @default(now())
@@ -511,6 +511,7 @@ enum AccountingSourceType {
   EXPENSE
   CASH_HANDOVER
   CASH_MOVEMENT
+  ADJUSTMENT
 }
 
 enum CashMovementType {

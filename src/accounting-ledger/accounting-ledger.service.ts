@@ -1,7 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { AccountingSourceType, CashMovementType, Prisma } from '@prisma/client';
 import { PrismaService } from '../shared/prisma.service';
-import { businessDateKey } from '../common/business-date';
+import { businessDateKey, assertNotFutureDate, startOfBusinessDay } from '../common/business-date';
 
 type LedgerFilters = {
   branchId?: string;
@@ -42,6 +42,7 @@ export class AccountingLedgerService {
   }
 
   async createCashMovement(body: { type: CashMovementType; amount: number; movementDate: string; marketId?: number; reference?: string; notes?: string }, user: any) {
+    assertNotFutureDate(body.movementDate, 'Movement date');
     const manager = await this.ownManager(user);
     if (!Number.isFinite(Number(body.amount)) || Number(body.amount) <= 0) throw new BadRequestException('Movement amount must be greater than zero.');
     if (body.marketId) {
@@ -74,7 +75,7 @@ export class AccountingLedgerService {
     if (filters.startDate || filters.endDate) {
       const end = filters.endDate ? new Date(filters.endDate) : undefined;
       end?.setHours(23, 59, 59, 999);
-      where.movementDate = { ...(filters.startDate ? { gte: new Date(filters.startDate) } : {}), ...(end ? { lte: end } : {}) };
+      where.movementDate = { ...(filters.startDate ? { gte: startOfBusinessDay(filters.startDate) } : {}), ...(end ? { lte: end } : {}) };
     }
     if (role === 'MANAGER') {
       const manager = await this.ownManager(user);
@@ -93,6 +94,65 @@ export class AccountingLedgerService {
     if (!movement) throw new NotFoundException('Treasury movement not found under this manager.');
     await this.ensureDayOpen(manager.id, movement.movementDate, movement.marketId);
     return this.prisma.cashMovement.delete({ where: { id } });
+  }
+
+  /**
+   * Posts an adjusting voucher when an admin approves a correction to an entry on a
+   * closed day. Original vouchers are immutable; only the difference is booked.
+   */
+  async postCorrection(params: { dayCloseId: number; transactionId: number; editRequestId: number; previousAmount: number; previousLateCharge: number; previousIsGap: boolean }) {
+    const [close, entry] = await Promise.all([
+      this.prisma.dayClose.findUnique({ where: { id: params.dayCloseId } }),
+      this.prisma.moneyTransaction.findUnique({ where: { id: params.transactionId }, include: { shopOwner: true } }),
+    ]);
+    if (!close || !entry) return null;
+    const isReceive = entry.type === 'RECEIVE';
+    const previousAmount = params.previousIsGap ? 0 : params.previousAmount;
+    const currentAmount = entry.isGap || (isReceive && entry.status !== 'COMPLETED') ? 0 : Number(entry.amount || 0);
+    const amountDiff = Math.round((currentAmount - previousAmount) * 100) / 100;
+    const lateDiff = isReceive ? Math.round((Number(entry.latePaymentCharge || 0) - (params.previousIsGap ? 0 : params.previousLateCharge)) * 100) / 100 : 0;
+    if (!amountDiff && !lateDiff) return null;
+
+    const party = `${entry.shopOwner.customerCode} · ${entry.shopOwner.shopName}`;
+    const memo = `${entry.transactionNo} correction #${params.editRequestId}`;
+    // value > 0 goes on the account's normal side, value < 0 on the opposite side.
+    const line = (accountCode: string, accountName: string, value: number, normal: 'debit' | 'credit') => {
+      const onNormal = value > 0;
+      const amount = Math.abs(value);
+      const debit = (normal === 'debit') === onNormal ? amount : 0;
+      const credit = debit ? 0 : amount;
+      return { accountCode, accountName, debit: this.money(debit), credit: this.money(credit), party, memo };
+    };
+    const lines = (isReceive
+      ? [
+          line('1000', 'Cash on Hand', amountDiff + lateDiff, 'debit'),
+          line('1200', 'Loan Receivable', amountDiff, 'credit'),
+          line('4100', 'Late Fee Income', lateDiff, 'credit'),
+        ]
+      : [
+          line('1200', 'Loan Receivable', amountDiff, 'debit'),
+          line('1000', 'Cash on Hand', amountDiff, 'credit'),
+        ]).filter((item) => Number(item.debit) || Number(item.credit));
+    const total = lines.reduce((sum, item) => sum + Number(item.debit), 0);
+
+    return this.prisma.accountingVoucher.upsert({
+      where: { dayCloseId_sourceType_sourceId: { dayCloseId: close.id, sourceType: AccountingSourceType.ADJUSTMENT, sourceId: params.editRequestId } },
+      update: {},
+      create: {
+        voucherNo: `JV-${this.dateKey(close.closeDate)}-${close.managerId}-A-${params.editRequestId}`,
+        businessDate: close.closeDate,
+        sourceType: AccountingSourceType.ADJUSTMENT,
+        sourceId: params.editRequestId,
+        description: `Approved correction of ${entry.transactionNo} for ${party}`,
+        managerId: close.managerId,
+        branchId: close.branchId,
+        marketId: entry.marketId,
+        dayCloseId: close.id,
+        totalDebit: this.money(total),
+        totalCredit: this.money(total),
+        lines: { create: lines },
+      },
+    });
   }
 
   async postDayClose(dayCloseId: number) {
@@ -275,7 +335,7 @@ export class AccountingLedgerService {
       const end = filters.endDate ? new Date(filters.endDate) : undefined;
       end?.setHours(23, 59, 59, 999);
       where.businessDate = {
-        ...(filters.startDate ? { gte: new Date(filters.startDate) } : {}),
+        ...(filters.startDate ? { gte: startOfBusinessDay(filters.startDate) } : {}),
         ...(end ? { lte: end } : {}),
       };
     }

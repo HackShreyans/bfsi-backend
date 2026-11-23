@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../shared/prisma.service';
-import { todayKey } from '../common/business-date';
+import { todayKey, startOfBusinessDay } from '../common/business-date';
 
 @Injectable()
 export class ReportsService {
@@ -47,7 +47,7 @@ export class ReportsService {
     endDate?.setHours(23, 59, 59, 999);
 
     return {
-      ...(filters.startDate ? { gte: new Date(filters.startDate) } : {}),
+      ...(filters.startDate ? { gte: startOfBusinessDay(filters.startDate) } : {}),
       ...(endDate ? { lte: endDate } : {}),
     };
   }
@@ -150,7 +150,7 @@ export class ReportsService {
     const rows = await Promise.all(managers.map(async (manager) => {
       const base = Number(manager.openingCash || 0);
       const common = { managerId: manager.id };
-      const [priorSent, priorReceived, priorExpenses, sent, received, expenses, close] = await Promise.all([
+      const [priorSent, priorReceived, priorExpenses, sent, received, expenses, close, priorMovements, movements] = await Promise.all([
         this.prisma.moneyTransaction.aggregate({ where: { ...common, type: 'SEND', status: { not: 'CANCELLED' }, entryDate: { lt: start } }, _sum: { amount: true } }),
         this.prisma.moneyTransaction.aggregate({ where: { ...common, type: 'RECEIVE', isGap: false, status: 'COMPLETED', entryDate: { lt: start } }, _sum: { amount: true, latePaymentCharge: true } }),
         this.prisma.dailyExpense.aggregate({ where: { ...common, expenseDate: { lt: start } }, _sum: { amount: true } }),
@@ -158,16 +158,23 @@ export class ReportsService {
         this.prisma.moneyTransaction.aggregate({ where: { ...common, type: 'RECEIVE', isGap: false, status: 'COMPLETED', entryDate: { gte: start, lte: end } }, _sum: { amount: true, latePaymentCharge: true } }),
         this.prisma.dailyExpense.aggregate({ where: { ...common, expenseDate: { gte: start, lte: end } }, _sum: { amount: true } }),
         this.prisma.dayClose.findFirst({ where: { ...common, marketId: null, closeDate: { gte: start, lte: end } }, orderBy: { updatedAt: 'desc' } }),
+        this.prisma.cashMovement.findMany({ where: { ...common, movementDate: { lt: start } }, select: { type: true, amount: true } }),
+        this.prisma.cashMovement.findMany({ where: { ...common, movementDate: { gte: start, lte: end } }, select: { type: true, amount: true } }),
       ]);
+      // Same rule as day close: withdrawals / adjustments in add cash, deposits / adjustments out remove it.
+      const movementNet = (items: Array<{ type: string; amount: unknown }>) =>
+        items.reduce((sum, item) => sum + (['BANK_WITHDRAWAL', 'CASH_ADJUSTMENT_IN'].includes(item.type) ? Number(item.amount) : -Number(item.amount)), 0);
       const openingCash = base
         - Number(priorSent._sum.amount || 0)
         + Number(priorReceived._sum.amount || 0)
         + Number(priorReceived._sum.latePaymentCharge || 0)
-        - Number(priorExpenses._sum.amount || 0);
+        - Number(priorExpenses._sum.amount || 0)
+        + movementNet(priorMovements);
       const sentAmount = Number(sent._sum.amount || 0);
       const receivedAmount = Number(received._sum.amount || 0) + Number(received._sum.latePaymentCharge || 0);
       const expenseAmount = Number(expenses._sum.amount || 0);
-      const closingCash = openingCash - sentAmount + receivedAmount - expenseAmount;
+      const cashMovementAmount = movementNet(movements);
+      const closingCash = openingCash - sentAmount + receivedAmount - expenseAmount + cashMovementAmount;
       return {
         managerId: manager.id,
         managerName: manager.user.fullName,
@@ -178,6 +185,7 @@ export class ReportsService {
         sentAmount,
         receivedAmount,
         expenseAmount,
+        cashMovementAmount,
         closingCash,
         dayCloseId: close?.id,
         dayCloseStatus: close?.status || 'OPEN',
@@ -192,6 +200,7 @@ export class ReportsService {
       sentAmount: rows.reduce((sum, row) => sum + row.sentAmount, 0),
       receivedAmount: rows.reduce((sum, row) => sum + row.receivedAmount, 0),
       expenseAmount: rows.reduce((sum, row) => sum + row.expenseAmount, 0),
+      cashMovementAmount: rows.reduce((sum, row) => sum + row.cashMovementAmount, 0),
       closingCash: rows.reduce((sum, row) => sum + row.closingCash, 0),
       rows,
     };

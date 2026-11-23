@@ -5,7 +5,7 @@ import { BackupsService } from '../backups/backups.service';
 import { CreateDayCloseDto } from './dto/create-day-close.dto';
 import { SubmitDayCloseDto } from './dto/submit-day-close.dto';
 import { AccountingLedgerService } from '../accounting-ledger/accounting-ledger.service';
-import { businessDateKey } from '../common/business-date';
+import { businessDateKey, assertNotFutureDate, startOfBusinessDay } from '../common/business-date';
 
 @Injectable()
 export class DayCloseService {
@@ -66,7 +66,7 @@ export class DayCloseService {
       const endDate = filters.endDate ? new Date(filters.endDate) : undefined;
       endDate?.setHours(23, 59, 59, 999);
       where.closeDate = {
-        ...(filters.startDate ? { gte: new Date(filters.startDate) } : {}),
+        ...(filters.startDate ? { gte: startOfBusinessDay(filters.startDate) } : {}),
         ...(endDate ? { lte: endDate } : {}),
       };
     }
@@ -90,6 +90,7 @@ export class DayCloseService {
   }
 
   async submitDaily(dto: SubmitDayCloseDto) {
+    assertNotFutureDate(dto.closeDate, 'Close date');
     const { start, end } = this.dayRange(dto.closeDate);
     const manager = await this.prisma.manager.findUnique({
       where: { id: dto.managerId },

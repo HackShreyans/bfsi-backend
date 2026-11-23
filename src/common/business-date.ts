@@ -1,3 +1,5 @@
+import { BadRequestException } from '@nestjs/common';
+
 /**
  * Business (calendar) dates.
  *
@@ -18,3 +20,26 @@ export const businessDateKey = (date: Date) => (isUtcMidnight(date) ? date.toISO
 
 /** Today's business date on the server (local calendar day, not UTC). */
 export const todayKey = () => localDateKey(new Date());
+
+/** Business date key for a date input ("YYYY-MM-DD" or ISO string / Date). */
+export const inputDateKey = (input: string | Date) =>
+  typeof input === 'string' && /^\d{4}-\d{2}-\d{2}/.test(input) ? input.slice(0, 10) : businessDateKey(new Date(input));
+
+/** Money records may not be dated after today (no pre-dated collections, loans, expenses or closes). */
+export const assertNotFutureDate = (input: string | Date | undefined | null, label = 'Date') => {
+  if (!input) return;
+  if (inputDateKey(input) > todayKey()) {
+    throw new BadRequestException(`${label} cannot be in the future.`);
+  }
+};
+
+/**
+ * Start of the business day for a "YYYY-MM-DD" filter value (server-local midnight).
+ * Works for both storage conventions: UTC-midnight dates (entries) and local-midnight
+ * dates (day closes, handovers), while still excluding the previous day.
+ */
+export const startOfBusinessDay = (input: string | Date) => {
+  const date = new Date(input);
+  date.setHours(0, 0, 0, 0);
+  return date;
+};

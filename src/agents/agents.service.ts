@@ -47,6 +47,11 @@ export class AgentsService {
     if (existingUser && existingUser.role.name !== 'AGENT') {
       throw new BadRequestException('Email already has a login.');
     }
+    // Never take over an existing agent through "create" (it would move them to
+    // another manager, change their password and re-activate a deactivated agent).
+    if (existingUser?.agent) {
+      throw new BadRequestException('An agent with this email already exists. Edit that agent instead.');
+    }
 
     return this.prisma.$transaction(async (tx) => {
       const agentRole = await tx.role.upsert({

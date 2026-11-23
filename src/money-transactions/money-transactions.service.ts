@@ -4,11 +4,15 @@ import { PrismaService } from '../shared/prisma.service';
 import { CreateMoneyTransactionDto } from './dto/create-money-transaction.dto';
 import { FilterMoneyTransactionsDto } from './dto/filter-money-transactions.dto';
 import { UpdateMoneyTransactionDto } from './dto/update-money-transaction.dto';
-import { businessDateKey } from '../common/business-date';
+import { businessDateKey, assertNotFutureDate } from '../common/business-date';
+import { AccountingLedgerService } from '../accounting-ledger/accounting-ledger.service';
 
 @Injectable()
 export class MoneyTransactionsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly accountingLedger: AccountingLedgerService,
+  ) {}
 
   private money(value: number) {
     return Number(value || 0).toFixed(2);
@@ -89,6 +93,7 @@ export class MoneyTransactionsService {
   }
 
   async create(dto: CreateMoneyTransactionDto) {
+    assertNotFutureDate(dto.entryDate, 'Entry date');
     const prefix = dto.type === 'SEND' ? 'SM' : 'RM';
     const {
       amount, dailyInstallment, totalDays, totalReceivable, latePaymentCharge = 0,
@@ -351,6 +356,7 @@ export class MoneyTransactionsService {
   }
 
   async update(id: number, dto: UpdateMoneyTransactionDto) {
+    assertNotFutureDate(dto.entryDate, 'Entry date');
     const existing = await this.prisma.moneyTransaction.findUnique({
       where: { id },
       include: { loanAccount: true },
@@ -557,7 +563,18 @@ export class MoneyTransactionsService {
         notes: data.notes,
       };
       await this.applyApprovedUpdate(request.transactionId, updatePayload);
-      await this.recalculateSubmittedCloses(request.transaction.managerId, originalDate, request.transaction.marketId);
+      const affectedCloses = await this.recalculateSubmittedCloses(request.transaction.managerId, originalDate, request.transaction.marketId);
+      // Keep the accounting books in step with the corrected entry (adjusting voucher for the difference).
+      for (const close of affectedCloses) {
+        await this.accountingLedger.postCorrection({
+          dayCloseId: close.id,
+          transactionId: request.transactionId,
+          editRequestId: request.id,
+          previousAmount: Number(request.transaction.amount || 0),
+          previousLateCharge: Number(request.transaction.latePaymentCharge || 0),
+          previousIsGap: Boolean(request.transaction.isGap),
+        });
+      }
       if (data.entryDate && new Date(data.entryDate).toISOString().slice(0, 10) !== originalDate.toISOString().slice(0, 10)) {
         await this.recalculateSubmittedCloses(request.transaction.managerId, new Date(data.entryDate), request.transaction.marketId);
       }
@@ -633,9 +650,9 @@ export class MoneyTransactionsService {
         status: { in: ['SUBMITTED', 'APPROVED'] },
       },
     });
-    if (!closes.length) return;
+    if (!closes.length) return [];
     const manager = await this.prisma.manager.findUnique({ where: { id: managerId } });
-    if (!manager) return;
+    if (!manager) return [];
 
     for (const close of closes) {
       const transactionScope: Prisma.MoneyTransactionWhereInput = {
@@ -646,23 +663,31 @@ export class MoneyTransactionsService {
         managerId,
         ...(close.marketId ? { marketId: close.marketId } : {}),
       };
-      const [priorSent, priorReceived, priorExpenses, sent, received, expenses] = await Promise.all([
+      const movementScope = { managerId, ...(close.marketId ? { marketId: close.marketId } : {}) };
+      const [priorSent, priorReceived, priorExpenses, sent, received, expenses, priorMovements, movements] = await Promise.all([
         this.prisma.moneyTransaction.aggregate({ where: { ...transactionScope, type: 'SEND', status: { not: 'CANCELLED' }, entryDate: { lt: start } }, _sum: { amount: true } }),
         this.prisma.moneyTransaction.aggregate({ where: { ...transactionScope, type: 'RECEIVE', isGap: false, status: 'COMPLETED', entryDate: { lt: start } }, _sum: { amount: true, latePaymentCharge: true } }),
         this.prisma.dailyExpense.aggregate({ where: { ...expenseScope, expenseDate: { lt: start } }, _sum: { amount: true } }),
         this.prisma.moneyTransaction.aggregate({ where: { ...transactionScope, type: 'SEND', status: { not: 'CANCELLED' }, entryDate: { gte: start, lte: end } }, _sum: { amount: true } }),
         this.prisma.moneyTransaction.aggregate({ where: { ...transactionScope, type: 'RECEIVE', isGap: false, status: 'COMPLETED', entryDate: { gte: start, lte: end } }, _sum: { amount: true, latePaymentCharge: true } }),
         this.prisma.dailyExpense.aggregate({ where: { ...expenseScope, expenseDate: { gte: start, lte: end } }, _sum: { amount: true } }),
+        this.prisma.cashMovement.findMany({ where: { ...movementScope, movementDate: { lt: start } }, select: { type: true, amount: true } }),
+        this.prisma.cashMovement.findMany({ where: { ...movementScope, movementDate: { gte: start, lte: end } }, select: { type: true, amount: true } }),
       ]);
+      // Same cash-movement rule as day close submission.
+      const movementNet = (items: Array<{ type: string; amount: unknown }>) =>
+        items.reduce((sum, item) => sum + (['BANK_WITHDRAWAL', 'CASH_ADJUSTMENT_IN'].includes(item.type) ? Number(item.amount) : -Number(item.amount)), 0);
       const openingCash = Number(manager.openingCash || 0)
         - Number(priorSent._sum.amount || 0)
         + Number(priorReceived._sum.amount || 0)
         + Number(priorReceived._sum.latePaymentCharge || 0)
-        - Number(priorExpenses._sum.amount || 0);
+        - Number(priorExpenses._sum.amount || 0)
+        + movementNet(priorMovements);
       const sentAmount = Number(sent._sum.amount || 0);
       const receivedAmount = Number(received._sum.amount || 0) + Number(received._sum.latePaymentCharge || 0);
       const expenseAmount = Number(expenses._sum.amount || 0);
-      const handoverAmount = openingCash - sentAmount + receivedAmount - expenseAmount;
+      const cashMovementAmount = movementNet(movements);
+      const handoverAmount = openingCash - sentAmount + receivedAmount - expenseAmount + cashMovementAmount;
       await this.prisma.dayClose.update({
         where: { id: close.id },
         data: {
@@ -670,6 +695,7 @@ export class MoneyTransactionsService {
           sentAmount: this.money(sentAmount),
           receivedAmount: this.money(receivedAmount),
           expenseAmount: this.money(expenseAmount),
+          cashMovementAmount: this.money(cashMovementAmount),
           handoverAmount: this.money(handoverAmount),
         },
       });
@@ -681,5 +707,6 @@ export class MoneyTransactionsService {
         },
       });
     }
+    return closes;
   }
 }
