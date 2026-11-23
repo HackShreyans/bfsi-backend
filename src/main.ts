@@ -6,6 +6,7 @@ import { AppModule } from './app.module';
 import { HttpExceptionFilter } from './common/filters/http-exception.filter';
 import { loadEnv } from './config/env';
 import { setupSwagger } from './swagger';
+import { StripSecretsInterceptor } from './common/interceptors/strip-secrets.interceptor';
 
 loadEnv();
 
@@ -20,16 +21,34 @@ async function bootstrap() {
   });
   app.setGlobalPrefix('api');
   app.use(helmet());
+  // Strict limit where it matters: password guessing on login (failed attempts only).
+  app.use(
+    '/api/auth/login',
+    rateLimit({
+      windowMs: 15 * 60 * 1000,
+      max: 20,
+      skipSuccessfulRequests: true,
+      standardHeaders: true,
+      legacyHeaders: false,
+      message: { statusCode: 429, message: 'Too many failed sign-in attempts. Please wait 15 minutes and try again.' },
+    }),
+  );
+  // General API limit. Field teams often share one public IP (office Wi-Fi or
+  // mobile carrier NAT), and one dashboard load makes ~15 requests, so 120/min
+  // locked out whole teams.
   app.use(
     rateLimit({
       windowMs: 60 * 1000,
-      max: 120,
-      message: 'Too many requests from this IP, please try again later.',
+      max: 600,
+      standardHeaders: true,
+      legacyHeaders: false,
+      message: { statusCode: 429, message: 'Too many requests. Please try again in a minute.' },
     }),
   );
 
   app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true, transformOptions: { enableImplicitConversion: true } }));
   app.useGlobalFilters(new HttpExceptionFilter());
+  app.useGlobalInterceptors(new StripSecretsInterceptor());
   setupSwagger(app);
 
   const port = process.env.PORT ? Number(process.env.PORT) : 4000;

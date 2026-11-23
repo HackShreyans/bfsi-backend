@@ -31,28 +31,28 @@ export class UsersController {
   }
 
   @Post()
-  create(@Body() body: CreateUserDto) {
-    return this.usersService.create(body);
+  create(@Body() body: CreateUserDto, @CurrentUser() actor: any) {
+    return this.usersService.create(body, actor);
   }
 
   @Patch(':id')
-  update(@Param('id') id: string, @Body() body: UpdateUserDto) {
-    return this.usersService.update(Number(id), body);
+  update(@Param('id') id: string, @Body() body: UpdateUserDto, @CurrentUser() actor: any) {
+    return this.usersService.update(Number(id), body, actor);
   }
 
   @Patch(':id/reset-password')
   resetPassword(@Param('id') id: string, @Body() body: ResetPasswordDto, @CurrentUser() user: any) {
-    return this.usersService.resetPassword(Number(id), body.password, user.id);
+    return this.usersService.resetPassword(Number(id), body.password, user.id, user);
   }
 
   @Patch(':id/force-logout')
   @Roles('SUPER_ADMIN', 'ADMIN')
-  forceLogout(@Param('id') id: string) {
-    return this.usersService.forceLogout(Number(id));
+  forceLogout(@Param('id') id: string, @CurrentUser() actor: any) {
+    return this.usersService.forceLogout(Number(id), actor);
   }
 
   @Delete(':id')
-  remove(@Param('id') id: string) {
-    return this.usersService.delete(Number(id));
+  remove(@Param('id') id: string, @CurrentUser() actor: any) {
+    return this.usersService.delete(Number(id), actor);
   }
 }
