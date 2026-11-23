@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { AccountingSourceType, CashMovementType, Prisma } from '@prisma/client';
 import { PrismaService } from '../shared/prisma.service';
+import { businessDateKey } from '../common/business-date';
 
 type LedgerFilters = {
   branchId?: string;
@@ -20,7 +21,7 @@ export class AccountingLedgerService {
   }
 
   private dateKey(value: Date) {
-    return value.toISOString().slice(0, 10).replace(/-/g, '');
+    return businessDateKey(value).replace(/-/g, '');
   }
 
   private async ownManager(user: any) {
@@ -83,7 +84,7 @@ export class AccountingLedgerService {
     const records = await this.prisma.cashMovement.findMany({ where, orderBy: { movementDate: 'desc' }, include: { manager: { include: { user: true } }, branch: true, market: true } });
     if (role === 'MANAGER') return records;
     const closes = await this.prisma.dayClose.findMany({ where: { status: { in: ['SUBMITTED', 'APPROVED'] } }, select: { managerId: true, marketId: true, closeDate: true } });
-    return records.filter((record) => closes.some((close) => close.managerId === record.managerId && (!close.marketId || close.marketId === record.marketId) && close.closeDate.toISOString().slice(0, 10) === record.movementDate.toISOString().slice(0, 10)));
+    return records.filter((record) => closes.some((close) => close.managerId === record.managerId && (!close.marketId || close.marketId === record.marketId) && businessDateKey(close.closeDate) === businessDateKey(record.movementDate)));
   }
 
   async removeCashMovement(id: number, user: any) {

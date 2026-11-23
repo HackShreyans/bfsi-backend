@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../shared/prisma.service';
+import { todayKey } from '../common/business-date';
 
 @Injectable()
 export class ReportsService {
@@ -133,7 +134,7 @@ export class ReportsService {
   }
 
   async dailyCashFlow(filters?: { branchId?: string; managerId?: string; date?: string }) {
-    const date = filters?.date || new Date().toISOString().slice(0, 10);
+    const date = filters?.date || todayKey();
     const start = new Date(date);
     start.setHours(0, 0, 0, 0);
     const end = new Date(start);
@@ -395,7 +396,7 @@ export class ReportsService {
   }
 
   async dailyAuditSummary(filters?: { branchId?: string; managerId?: string; date?: string }) {
-    const date = filters?.date || new Date().toISOString().slice(0, 10);
+    const date = filters?.date || todayKey();
     const start = new Date(date);
     start.setHours(0, 0, 0, 0);
     const end = new Date(start);

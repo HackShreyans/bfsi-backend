@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../shared/prisma.service';
 import { CreateDailyExpenseDto } from './dto/create-daily-expense.dto';
 import { FilterDailyExpenseDto } from './dto/filter-daily-expense.dto';
+import { businessDateKey } from '../common/business-date';
 
 @Injectable()
 export class DailyExpensesService {
@@ -115,7 +116,7 @@ export class DailyExpensesService {
     return records.filter((record) => closes.some((close) =>
       close.managerId === record.managerId &&
       (!close.marketId || close.marketId === record.marketId) &&
-      close.closeDate.toISOString().slice(0, 10) === record.expenseDate.toISOString().slice(0, 10),
+      businessDateKey(close.closeDate) === businessDateKey(record.expenseDate),
     ));
   }
 

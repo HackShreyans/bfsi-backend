@@ -5,6 +5,7 @@ import { BackupsService } from '../backups/backups.service';
 import { CreateDayCloseDto } from './dto/create-day-close.dto';
 import { SubmitDayCloseDto } from './dto/submit-day-close.dto';
 import { AccountingLedgerService } from '../accounting-ledger/accounting-ledger.service';
+import { businessDateKey } from '../common/business-date';
 
 @Injectable()
 export class DayCloseService {
@@ -208,7 +209,7 @@ export class DayCloseService {
       status: 'SUBMITTED' as const,
     };
 
-    await this.backupsService.createDayCloseSnapshot(`Before day close ${start.toISOString().slice(0, 10)} - manager ${manager.user.fullName}`, {
+    await this.backupsService.createDayCloseSnapshot(`Before day close ${businessDateKey(start)} - manager ${manager.user.fullName}`, {
       submittedAt: new Date().toISOString(),
       input: dto,
       existingClose,
@@ -230,12 +231,12 @@ export class DayCloseService {
           userId: manager.userId,
           action: 'DAY_CLOSE_RESUBMITTED',
           resource: 'DayClose',
-          detail: `Resubmitted day close ${updated.id} for ${start.toISOString().slice(0, 10)}`,
+          detail: `Resubmitted day close ${updated.id} for ${businessDateKey(start)}`,
         },
       });
       await this.notifyAdmins(
         'Day close resubmitted',
-        `${manager.user.fullName} resubmitted day close for ${start.toISOString().slice(0, 10)}.`,
+        `${manager.user.fullName} resubmitted day close for ${businessDateKey(start)}.`,
         { dayCloseId: updated.id, managerId: manager.id, branchId: manager.branchId },
       );
       await this.accountingLedgerService.postDayClose(updated.id);
@@ -251,12 +252,12 @@ export class DayCloseService {
         userId: manager.userId,
         action: 'DAY_CLOSE_SUBMITTED',
         resource: 'DayClose',
-        detail: `Submitted day close ${close.id} for ${start.toISOString().slice(0, 10)}`,
+        detail: `Submitted day close ${close.id} for ${businessDateKey(start)}`,
       },
     });
     await this.notifyAdmins(
       'Day close submitted',
-      `${manager.user.fullName} submitted day close for ${start.toISOString().slice(0, 10)}.`,
+      `${manager.user.fullName} submitted day close for ${businessDateKey(start)}.`,
       { dayCloseId: close.id, managerId: manager.id, branchId: manager.branchId },
     );
     await this.accountingLedgerService.postDayClose(close.id);
@@ -284,14 +285,14 @@ export class DayCloseService {
       data: {
         action: 'DAY_CLOSE_APPROVED',
         resource: 'DayClose',
-        detail: `Approved day close ${close.id} for ${close.closeDate.toISOString().slice(0, 10)}`,
+        detail: `Approved day close ${close.id} for ${businessDateKey(close.closeDate)}`,
       },
     });
     await this.prisma.notification.create({
       data: {
         userId: close.manager.userId,
         title: 'Day close approved',
-        message: `Your day close for ${close.closeDate.toISOString().slice(0, 10)} was approved.`,
+        message: `Your day close for ${businessDateKey(close.closeDate)} was approved.`,
         meta: { dayCloseId: close.id, branchId: close.branchId },
       },
     });

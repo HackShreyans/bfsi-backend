@@ -4,6 +4,7 @@ import { PrismaService } from '../shared/prisma.service';
 import { CreateMoneyTransactionDto } from './dto/create-money-transaction.dto';
 import { FilterMoneyTransactionsDto } from './dto/filter-money-transactions.dto';
 import { UpdateMoneyTransactionDto } from './dto/update-money-transaction.dto';
+import { businessDateKey } from '../common/business-date';
 
 @Injectable()
 export class MoneyTransactionsService {
@@ -303,7 +304,7 @@ export class MoneyTransactionsService {
       return records.filter((record) => closes.some((close) =>
         close.managerId === record.managerId &&
         (!close.marketId || close.marketId === record.marketId) &&
-        close.closeDate.toISOString().slice(0, 10) === record.entryDate.toISOString().slice(0, 10),
+        businessDateKey(close.closeDate) === businessDateKey(record.entryDate),
       ));
     }
     if (role !== 'AGENT') return this.list(filters);
