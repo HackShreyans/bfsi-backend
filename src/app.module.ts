@@ -24,9 +24,11 @@ import { RedisService } from './shared/redis.service';
 import { getEnvFilePath } from './config/env';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 import { RolesGuard } from './common/guards/roles.guard';
+import { LoanRiskModule } from './loan-risk/loan-risk.module';
 
 @Module({
   imports: [
+    LoanRiskModule,
     ConfigModule.forRoot({
       isGlobal: true,
       envFilePath: [getEnvFilePath(), '.env'],

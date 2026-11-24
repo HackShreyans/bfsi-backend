@@ -150,8 +150,8 @@ model ShopOwner {
   shopName          String
   phone             String?
   address           String?
-  aadhaarNo         String?
-  panNo             String?
+  aadhaarNo         String?            @unique
+  panNo             String?            @unique
   referenceName     String?
   referencePhone    String?
   guarantorName     String?
@@ -234,6 +234,12 @@ model LoanAccount {
   netDisbursedAmount Decimal?          @db.Decimal(12, 2)
   kfsAcknowledgedAt DateTime?
   status           LoanStatus         @default(ACTIVE)
+  /// Days past due of the oldest unpaid installment (updated by the daily classification job).
+  dpd              Int                @default(0)
+  overdueAmount    Decimal            @default(0) @db.Decimal(12, 2)
+  assetClass       AssetClass         @default(STANDARD)
+  npaSince         DateTime?
+  classifiedAt     DateTime?
   notes            String?
   transactions     MoneyTransaction[]
   createdAt        DateTime           @default(now())
@@ -461,6 +467,15 @@ enum CashHandoverStatus {
   REJECTED
 }
 
+/// RBI-style asset classification by days past due (SMA-0 1–30, SMA-1 31–60, SMA-2 61–90, NPA > 90).
+enum AssetClass {
+  STANDARD
+  SMA_0
+  SMA_1
+  SMA_2
+  NPA
+}
+
 enum LoanStatus {
   ACTIVE
   CLOSED
@@ -539,4 +554,11 @@ model AgentMarket {
 
   @@unique([agentId, marketId])
   @@index([marketId])
+}
+
+/// Gap-free, race-safe document numbering (SM-/RM- transactions, LN- loan accounts).
+model NumberSequence {
+  name      String   @id
+  value     Int
+  updatedAt DateTime @updatedAt
 }

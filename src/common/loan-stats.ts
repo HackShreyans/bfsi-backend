@@ -1,5 +1,6 @@
 import { PrismaService } from '../shared/prisma.service';
 import { businessDateKey, todayKey } from './business-date';
+import { AssetClassName, delinquency, loanPricing } from './loan-risk';
 
 /**
  * Repayment statistics shared by agent and manager screens.
@@ -25,6 +26,10 @@ export type LoanStats = RepaymentScore & {
   daysElapsed: number; // calendar days since start (day 1 = start date), capped at tenure
   daysToMaturity: number | null;
   progressPercent: number; // share of total repayable collected
+  dpd: number; // days past due of the oldest unpaid installment
+  overdueAmount: number; // installments due before today that are unpaid
+  assetClass: AssetClassName; // STANDARD / SMA_0 / SMA_1 / SMA_2 / NPA
+  pricing: ReturnType<typeof loanPricing>;
 };
 
 const round2 = (value: number) => Math.round(value * 100) / 100;
@@ -49,6 +54,10 @@ export function repaymentScore(paidDays: number, gapDays: number): RepaymentScor
 
 type LoanLike = {
   id: number;
+  principalAmount?: unknown;
+  processingFee?: unknown;
+  otherCharges?: unknown;
+  status?: string;
   totalReceivable: unknown;
   dailyInstallment: unknown;
   totalDays: number;
@@ -92,6 +101,13 @@ export async function loadLoanStats(prisma: PrismaService, loans: LoanLike[]) {
       daysElapsed: Math.max(0, Math.min(loan.totalDays, today - start + 1)),
       daysToMaturity: maturity === null ? null : Math.max(0, maturity - today),
       progressPercent: receivable > 0 ? Math.min(100, Math.round(((collectedAmount + lateFees) / receivable) * 1000) / 10) : 0,
+      ...delinquency({ receivable, daily, totalDays: loan.totalDays, startDay: start, today, paid: collectedAmount + lateFees, active: (loan.status ?? 'ACTIVE') === 'ACTIVE' }),
+      pricing: loanPricing({
+        principal: Number(loan.principalAmount || 0),
+        receivable,
+        days: loan.totalDays,
+        fees: Number(loan.processingFee || 0) + Number(loan.otherCharges || 0),
+      }),
     });
   }
   return stats;

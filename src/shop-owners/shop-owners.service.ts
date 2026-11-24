@@ -1,10 +1,11 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../shared/prisma.service';
 import { CreateLoanAccountDto } from './dto/create-loan-account.dto';
 import { CreateShopOwnerDto } from './dto/create-shop-owner.dto';
 import { UpdateShopOwnerDto } from './dto/update-shop-owner.dto';
 import { agentMarketIds } from '../common/agent-markets';
 import { loadCustomerScores, loadLoanStats } from '../common/loan-stats';
+import { normalizeKyc } from '../common/kyc';
 
 @Injectable()
 export class ShopOwnersService {
@@ -19,8 +20,37 @@ export class ShopOwnersService {
     };
   }
 
-  create(dto: CreateShopOwnerDto) {
-    return this.prisma.shopOwner.create({ data: this.customerData(dto) as any, include: { market: true, manager: { include: { user: true } } } });
+  /** One customer per Aadhaar / PAN: refuse duplicates with a clear message. */
+  private async ensureUniqueKyc(dto: { aadhaarNo?: string | null; panNo?: string | null }, exceptId?: number) {
+    for (const [field, label] of [['aadhaarNo', 'Aadhaar'], ['panNo', 'PAN']] as const) {
+      const value = dto[field];
+      if (!value) continue;
+      const existing = await this.prisma.shopOwner.findFirst({
+        where: { [field]: value, ...(exceptId ? { id: { not: exceptId } } : {}) },
+        select: { customerCode: true, fullName: true, market: { select: { name: true } } },
+      });
+      if (existing) {
+        throw new ConflictException(`This ${label} is already registered to customer ${existing.customerCode} (${existing.fullName}, ${existing.market?.name || 'market'}). One person can have only one customer record.`);
+      }
+    }
+  }
+
+  /** Database unique index is the final guard against two simultaneous registrations. */
+  private duplicateKycError(error: unknown): never {
+    if ((error as any)?.code === 'P2002') {
+      const target = String((error as any)?.meta?.target || '');
+      if (target.includes('aadhaar')) throw new ConflictException('This Aadhaar is already registered to another customer.');
+      if (target.includes('pan')) throw new ConflictException('This PAN is already registered to another customer.');
+    }
+    throw error;
+  }
+
+  async create(input: CreateShopOwnerDto) {
+    const dto = normalizeKyc(input);
+    await this.ensureUniqueKyc(dto);
+    return this.prisma.shopOwner
+      .create({ data: this.customerData(dto) as any, include: { market: true, manager: { include: { user: true } } } })
+      .catch((error) => this.duplicateKycError(error));
   }
 
   /** Adds repayment stats to each loan and a repayment score to each customer. */
@@ -119,7 +149,9 @@ export class ShopOwnersService {
     return this.create({ ...dto, managerId: manager.id });
   }
 
-  update(id: number, dto: UpdateShopOwnerDto) {
+  async update(id: number, input: UpdateShopOwnerDto) {
+    const dto = normalizeKyc(input as any) as UpdateShopOwnerDto;
+    await this.ensureUniqueKyc(dto as any, id);
     return this.prisma.shopOwner.update({
       where: { id },
       data: this.customerData(dto) as any,
@@ -129,7 +161,7 @@ export class ShopOwnersService {
         loanAccounts: { include: { transactions: { orderBy: { entryDate: 'asc' }, include: { agent: { include: { user: true } }, manager: { include: { user: true } } } } } },
         moneyTransactions: { orderBy: { entryDate: 'desc' }, include: { agent: { include: { user: true } }, manager: { include: { user: true } } } },
       },
-    });
+    }).catch((error) => this.duplicateKycError(error));
   }
 
   async updateForUser(id: number, dto: UpdateShopOwnerDto, user: any) {

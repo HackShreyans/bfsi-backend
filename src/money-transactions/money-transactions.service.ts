@@ -7,6 +7,7 @@ import { UpdateMoneyTransactionDto } from './dto/update-money-transaction.dto';
 import { businessDateKey, assertNotFutureDate } from '../common/business-date';
 import { AccountingLedgerService } from '../accounting-ledger/accounting-ledger.service';
 import { agentMarketIds } from '../common/agent-markets';
+import { nextSequence } from '../common/sequence';
 
 @Injectable()
 export class MoneyTransactionsService {
@@ -148,12 +149,16 @@ export class MoneyTransactionsService {
     if (dto.type === 'RECEIVE') await this.ensureAgentCanCollectMarket(dto.agentId, dto.marketId, dto.managerId);
 
     return this.prisma.$transaction(async (tx) => {
-      const transactionCount = await tx.moneyTransaction.count({ where: { type: dto.type } });
-      const transactionNo = `${prefix}-${String(transactionCount + 1001).padStart(4, '0')}`;
+      // Race-safe: reserved with a row lock, never reused.
+      const sequenceValue = await nextSequence(tx, prefix, async () => {
+        const last = await tx.moneyTransaction.findMany({ where: { transactionNo: { startsWith: `${prefix}-` } }, select: { transactionNo: true } });
+        return Math.max(1000, ...last.map((item) => Number(item.transactionNo.slice(prefix.length + 1)) || 0));
+      });
+      const transactionNo = `${prefix}-${String(sequenceValue).padStart(4, '0')}`;
       let loanAccountId = dto.loanAccountId;
 
       if (dto.type === 'SEND' && !loanAccountId) {
-        const loanCount = await tx.loanAccount.count({ where: { shopOwnerId: dto.shopOwnerId } });
+        const loanCount = (await nextSequence(tx, `LN-${dto.shopOwnerId}`, async () => 1000 + (await tx.loanAccount.count({ where: { shopOwnerId: dto.shopOwnerId } })))) - 1001;
         const maturityDate = new Date(dto.entryDate);
         maturityDate.setDate(maturityDate.getDate() + totalDays! - 1);
         const loanAccount = await tx.loanAccount.create({

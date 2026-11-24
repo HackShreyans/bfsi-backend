@@ -12,6 +12,16 @@ const today = dateKey(new Date());
 const tomorrow = (() => { const d = new Date(); d.setDate(d.getDate() + 1); return dateKey(d); })();
 const addDays = (key, n) => { const [y, m, d] = key.split('-').map(Number); const dt = new Date(Date.UTC(y, m - 1, d + n)); return dt.toISOString().slice(0, 10); };
 
+
+// Valid, unique test Aadhaar numbers (Verhoeff check digit) and PANs.
+const VD = [[0,1,2,3,4,5,6,7,8,9],[1,2,3,4,0,6,7,8,9,5],[2,3,4,0,1,7,8,9,5,6],[3,4,0,1,2,8,9,5,6,7],[4,0,1,2,3,9,5,6,7,8],[5,9,8,7,6,0,4,3,2,1],[6,5,9,8,7,1,0,4,3,2],[7,6,5,9,8,2,1,0,4,3],[8,7,6,5,9,3,2,1,0,4],[9,8,7,6,5,4,3,2,1,0]];
+const VP = [[0,1,2,3,4,5,6,7,8,9],[1,5,7,6,2,8,3,0,9,4],[5,8,0,3,7,9,6,1,4,2],[8,9,1,6,0,4,3,5,2,7],[9,4,5,3,1,2,6,8,7,0],[4,2,8,6,5,7,3,9,0,1],[2,7,9,3,8,0,6,4,1,5],[7,0,4,6,9,1,3,2,5,8]];
+const verhoeff = (digits) => { let c = 0; digits.split('').reverse().forEach((ch, i) => { c = VD[c][VP[i % 8][Number(ch)]]; }); return c === 0; };
+const RUN_SEED = String(Date.now()).slice(-7);
+let aadhaarCounter = 0;
+const newAadhaar = () => { const base = `${2 + (aadhaarCounter % 8)}${RUN_SEED}${String(aadhaarCounter++).padStart(3, '0')}`; for (let d = 0; d < 10; d++) if (verhoeff(base + d)) return base + d; };
+let panCounter = 0;
+const newPan = () => { const L = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; const n = Number(RUN_SEED) + panCounter++; return `${L[n % 24]}${L[(n >> 3) % 24]}${L[(n >> 6) % 24]}P${L[(n >> 9) % 24]}${String(n % 10000).padStart(4, '0')}${L[(n >> 12) % 24]}`; };
 const results = [];
 const findings = [];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -198,7 +208,7 @@ await t('Manager is refused admin actions (create market, list branches)', async
 
 const cust = (n, market, extra = {}) => call(S.mgr, 'POST', '/shop-owners', {
   customerCode: `${SUFFIX}-C${n}`.toUpperCase(), fullName: `${SUFFIX} Customer ${n}`, shopName: `${SUFFIX} Shop ${n}`, phone: `91000001${pad(n)}`, address: 'Lane',
-  aadhaarNo: `9999888877${pad(n)}`, kycStatus: 'VERIFIED', riskCategory: 'LOW', kycVerifiedAt: new Date().toISOString(), consentAt: new Date().toISOString(),
+  aadhaarNo: newAadhaar(), kycStatus: 'VERIFIED', riskCategory: 'LOW', kycVerifiedAt: new Date().toISOString(), consentAt: new Date().toISOString(),
   marketId: market, managerId: S.mgrA.id, ...extra
 });
 await t('Manager creates customers (4 verified, 1 KYC pending, 1 on HOLD)', async () => {
@@ -220,6 +230,7 @@ await t('Loan 1: ₹10,000 → ₹12,000 over 50 days at ₹240/day, fee ₹200 
   const loan = (await loanOf(S.c1)).find((l) => l.status === 'ACTIVE'); S.loan1 = loan;
   eq(loan.principalAmount, 10000, 'principal'); eq(loan.totalReceivable, 12000, 'receivable'); eq(loan.dailyInstallment, 240, 'daily');
   same(loan.totalDays, 50, 'days'); eq(loan.processingFee, 200, 'fee'); eq(loan.netDisbursedAmount, 9800, 'net disbursed');
+  eq(loan.stats.pricing.apr, 314.47, 'APR incl. fees'); eq(loan.stats.pricing.flatRatePa, 146, 'flat rate p.a.'); eq(loan.stats.pricing.interestAmount, 2000, 'interest');
   same(String(loan.startDate).slice(0, 10), today, 'start date');
   same(String(loan.maturityDate).slice(0, 10), addDays(today, 49), 'maturity (start + 49 days)');
   return `${loan.accountNo}, matures ${String(loan.maturityDate).slice(0, 10)}`;
@@ -473,7 +484,7 @@ await t('Manager B creates an agent for markets B1 + B2', async () => {
 });
 await t('Assigning a market from another branch is refused', async () =>
   no(await call(S.mgrBTok, 'POST', '/agents', { fullName: 'X', email: mail('agentbad'), password: PW, managerId: S.mgrB.id, marketIds: [S.mB1.id, S.mA1.id] }), 'cross', [400, 404]));
-const custB = (n, market) => call(S.mgrBTok, 'POST', '/shop-owners', { customerCode: `${SUFFIX}-B${n}`.toUpperCase(), fullName: `${SUFFIX} B Customer ${n}`, shopName: `${SUFFIX} B Shop ${n}`, aadhaarNo: `8888777766${pad(n)}`, kycStatus: 'VERIFIED', kycVerifiedAt: new Date().toISOString(), consentAt: new Date().toISOString(), marketId: market });
+const custB = (n, market) => call(S.mgrBTok, 'POST', '/shop-owners', { customerCode: `${SUFFIX}-B${n}`.toUpperCase(), fullName: `${SUFFIX} B Customer ${n}`, shopName: `${SUFFIX} B Shop ${n}`, aadhaarNo: newAadhaar(), kycStatus: 'VERIFIED', kycVerifiedAt: new Date().toISOString(), consentAt: new Date().toISOString(), marketId: market });
 const lendB = (c, market) => call(S.mgrBTok, 'POST', '/money-transactions', { type: 'SEND', shopOwnerId: c.id, managerId: S.mgrB.id, marketId: market, amount: 1000, paymentMode: 'CASH', entryDate: today, totalDays: 10, totalReceivable: 1200, dailyInstallment: 120, kfsAcknowledgedAt: new Date().toISOString() });
 await t('Manager B lends to one customer in B1 and one in B2', async () => {
   S.b1 = ok(await custB(1, S.mB1.id), 'b1'); S.b2 = ok(await custB(2, S.mB2.id), 'b2');
@@ -558,6 +569,70 @@ await t('A customer with no verified days shows NEW (no score)', async () => {
   const d = ok(await call(S.mgrBTok, 'GET', `/shop-owners/${fresh.id}`), 'detail');
   same(d.repayment.band, 'NEW', 'band'); same(d.repayment.score, null, 'score');
 });
+
+// ======================================================================
+head('10. KYC RULES, SAFE NUMBERING, OVERDUE / NPA');
+const kycCust = (extra) => call(S.mgrBTok, 'POST', '/shop-owners', { customerCode: `${SUFFIX}-K${Math.random().toString(36).slice(2, 7)}`.toUpperCase(), fullName: 'KYC Test', shopName: 'KYC Shop', kycStatus: 'VERIFIED', kycVerifiedAt: new Date().toISOString(), marketId: S.mB1.id, ...extra });
+await t('Invalid Aadhaar (wrong length / check digit / starts with 1) is refused', async () => {
+  no(await kycCust({ aadhaarNo: '5438494394' }), '10 digits', [400]);
+  const good = newAadhaar();
+  no(await kycCust({ aadhaarNo: good.slice(0, 11) + ((Number(good[11]) + 1) % 10) }), 'check digit', [400]);
+  no(await kycCust({ aadhaarNo: '1' + good.slice(1) }), 'starts with 1', [400]);
+});
+await t('Invalid PAN is refused; CKYC must be 14 digits', async () => {
+  no(await kycCust({ panNo: 'GAUJEJDIJ' }), 'pan', [400]);
+  no(await kycCust({ panNo: 'ABCXE1234F' }), 'holder type', [400]);
+  no(await kycCust({ ckycNumber: '12345' }), 'ckyc', [400]);
+});
+await t('Spaces and lowercase are normalised (Aadhaar "xxxx xxxx xxxx", pan in lowercase)', async () => {
+  const a = newAadhaar(); const p = newPan();
+  const c = ok(await kycCust({ aadhaarNo: `${a.slice(0, 4)} ${a.slice(4, 8)} ${a.slice(8)}`, panNo: p.toLowerCase() }), 'create');
+  same(c.aadhaarNo, a, 'aadhaar stored'); same(c.panNo, p, 'pan stored');
+  S.kycA = a; S.kycP = p; S.kycCust = c;
+});
+await t('Same Aadhaar or PAN on a second customer is refused (names the existing customer)', async () => {
+  const r1 = await kycCust({ aadhaarNo: S.kycA });
+  no(r1, 'dup aadhaar', [409]);
+  if (!String(msg(r1)).includes(S.kycCust.customerCode)) throw new Error('message does not name the existing customer');
+  no(await kycCust({ panNo: S.kycP.toLowerCase() }), 'dup pan', [409]);
+  no(await call(S.mgr, 'POST', '/shop-owners', { customerCode: `${SUFFIX}-KX`.toUpperCase(), fullName: 'X', shopName: 'X', aadhaarNo: S.kycA, marketId: S.mA1.id }), 'dup across branches', [409]);
+});
+await t('Editing a customer to another customer\'s Aadhaar is refused', async () => {
+  no(await call(S.mgrBTok, 'PATCH', `/shop-owners/${S.b1.id}`, { aadhaarNo: S.kycA }), 'edit dup', [409]);
+});
+await t('6 loans disbursed at the same instant all succeed with unique, consecutive numbers', async () => {
+  const custs = [];
+  for (let i = 0; i < 6; i++) custs.push(ok(await kycCust({ aadhaarNo: newAadhaar() }), `c${i}`));
+  const results = await Promise.all(custs.map((c) => fetch(`${BASE}/money-transactions`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${S.mgrBTok}` }, body: JSON.stringify({ type: 'SEND', shopOwnerId: c.id, managerId: S.mgrB.id, marketId: S.mB1.id, amount: 500, paymentMode: 'CASH', entryDate: today, totalDays: 5, totalReceivable: 600, dailyInstallment: 120 }) }).then(async (r) => ({ status: r.status, body: await r.json() }))));
+  const bad = results.filter((r) => r.status >= 300);
+  if (bad.length) throw new Error(`${bad.length} failed: ${bad.map((r) => r.body.message).join('; ')}`);
+  const nums = results.map((r) => Number(r.body.transactionNo.slice(3))).sort((a, b) => a - b);
+  same(new Set(nums).size, 6, 'unique numbers');
+  same(nums[5] - nums[0], 5, 'consecutive');
+  return `SM-${nums[0]} … SM-${nums[5]}`;
+});
+await t('Overdue classification: 40-day-old loan with 2 paid days → 38 DPD (SMA-1); 100-day-old unpaid loan → NPA', async () => {
+  const lend = async (c, ago) => { ok(await call(S.mgrBTok, 'POST', '/money-transactions', { type: 'SEND', shopOwnerId: c.id, managerId: S.mgrB.id, marketId: S.mB1.id, amount: 1000, paymentMode: 'CASH', entryDate: daysAgo(ago), totalDays: 10, totalReceivable: 1200, dailyInstallment: 120 }), 'lend'); return (await loanOf(c, S.mgrBTok))[0]; };
+  const c1 = ok(await kycCust({ aadhaarNo: newAadhaar() }), 'c1'); const c2 = ok(await kycCust({ aadhaarNo: newAadhaar() }), 'c2');
+  const l1 = await lend(c1, 40); const l2 = await lend(c2, 100);
+  for (const ago of [40, 39]) {
+    const e = ok(await call(S.agMulti, 'POST', '/money-transactions', { type: 'RECEIVE', shopOwnerId: c1.id, loanAccountId: l1.id, managerId: S.mgrB.id, marketId: S.mB1.id, amount: 120, paymentMode: 'CASH', entryDate: daysAgo(ago), status: 'PENDING' }), 'collect');
+    ok(await call(S.mgrBTok, 'PATCH', `/money-transactions/${e.id}`, { status: 'COMPLETED' }), 'verify');
+  }
+  const run = ok(await call(S.admin, 'POST', '/loan-risk/classify'), 'classify');
+  const d1 = ok(await call(S.mgrBTok, 'GET', `/shop-owners/${c1.id}`), 'c1').loanAccounts[0];
+  const d2 = ok(await call(S.mgrBTok, 'GET', `/shop-owners/${c2.id}`), 'c2').loanAccounts[0];
+  same(d1.dpd, 38, 'loan 1 stored DPD'); same(d1.assetClass, 'SMA_1', 'loan 1 class'); eq(d1.overdueAmount, 960, 'loan 1 overdue');
+  same(d1.stats.dpd, 38, 'loan 1 live DPD matches job');
+  same(d2.dpd, 100, 'loan 2 DPD'); same(d2.assetClass, 'NPA', 'loan 2 class'); eq(d2.overdueAmount, 1200, 'loan 2 overdue');
+  if (!d2.npaSince) throw new Error('npaSince not recorded');
+  const n = ok(await call(S.mgrBTok, 'GET', '/notifications', null, { userId: (await login(mail('managerb'))).user.id }), 'notes');
+  if (!n.some((x) => x.title === 'Loan became NPA' && x.message.includes(d2.accountNo))) throw new Error('manager not notified of NPA');
+  const sum = ok(await call(S.mgrBTok, 'GET', '/loan-risk/summary'), 'summary');
+  if (!(sum.classes.find((c) => c.assetClass === 'NPA')?.loans >= 1)) throw new Error('summary missing NPA');
+  return `job: ${JSON.stringify(run)}`;
+});
+await t('Agents cannot run classification', async () => no(await call(S.agMulti, 'POST', '/loan-risk/classify'), 'agent', [403]));
 
 // ======================================================================
 const failed = results.filter((r) => !r.ok);
