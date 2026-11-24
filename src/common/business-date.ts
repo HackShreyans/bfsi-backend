@@ -43,3 +43,12 @@ export const startOfBusinessDay = (input: string | Date) => {
   date.setHours(0, 0, 0, 0);
   return date;
 };
+
+/** Adds whole days to a "YYYY-MM-DD" key. */
+export const addDaysToKey = (key: string, days: number) => {
+  const [y, m, d] = key.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+};
+
+/** Late charge may be added only this many days after the loan end (maturity) date. */
+export const LATE_CHARGE_GRACE_DAYS = 8;

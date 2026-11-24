@@ -272,9 +272,10 @@ const collect = (token, c, loan, amount, extra = {}) => call(token, 'POST', '/mo
   type: 'RECEIVE', shopOwnerId: c.id, loanAccountId: loan.id, managerId: S.mgrA.id, agentId: S.ag1.id, marketId: c.marketId,
   amount, paymentMode: 'CASH', entryDate: today, collectionDay: 1, isGap: false, notes: '', status: 'PENDING', ...extra
 });
-await t('Collect ₹240 + ₹10 late fee from customer 1 → PENDING', async () => {
-  S.e1 = ok(await collect(S.ag, S.c1, S.loan1, 240, { latePaymentCharge: 10 }), 'collect');
-  same(S.e1.status, 'PENDING', 'status'); eq(S.e1.amount, 240, 'amount'); eq(S.e1.latePaymentCharge, 10, 'late');
+await t('Late charge on a loan that has not ended is refused; collect ₹240 from customer 1 → PENDING', async () => {
+  no(await collect(S.ag, S.c1, S.loan1, 240, { latePaymentCharge: 10 }), 'late before end', [400]);
+  S.e1 = ok(await collect(S.ag, S.c1, S.loan1, 240), 'collect');
+  same(S.e1.status, 'PENDING', 'status'); eq(S.e1.amount, 240, 'amount');
 });
 await t('Second collection for the same customer and day is refused', async () => no(await collect(S.ag, S.c1, S.loan1, 240), 'dup', [400]));
 await t('Gap without a reason is refused; gap with reason accepted', async () => {
@@ -294,9 +295,10 @@ await t('Agent 2 (market A2) cannot see agent 1\'s collections', async () => {
   const list = ok(await call(S.ag2Tok, 'GET', '/money-transactions'), 'list');
   if (list.some((x) => x.id === S.e1.id)) throw new Error('agent 2 sees agent 1 entry');
 });
-await t('Agent submits cash handover ₹370 (240 + 10 + 120); duplicate refused', async () => {
-  S.h1 = ok(await call(S.ag, 'POST', '/cash-handovers', { submittedAmount: 370, handoverDate: today, notes: 'Evening cash' }), 'handover');
-  eq(S.h1.submittedAmount, 370, 'amount'); same(S.h1.status, 'SUBMITTED', 'status');
+await t('Agent submits cash handover ₹360 (240 + 120); a wrong amount is refused; duplicate refused', async () => {
+  no(await call(S.ag, 'POST', '/cash-handovers', { submittedAmount: 370, handoverDate: today }), 'wrong amount', [400]);
+  S.h1 = ok(await call(S.ag, 'POST', '/cash-handovers', { submittedAmount: 360, handoverDate: today, notes: 'Evening cash' }), 'handover');
+  eq(S.h1.submittedAmount, 360, 'amount'); same(S.h1.status, 'SUBMITTED', 'status');
   no(await call(S.ag, 'POST', '/cash-handovers', { submittedAmount: 1, handoverDate: today }), 'dup', [400]);
 });
 await t('Agent history shows today\'s 3 entries', async () => {
@@ -328,11 +330,12 @@ await t('Renewal: customer 3 gets a new loan after the old one closed (₹200 �
   const loans = await loanOf(S.c3); same(loans.filter((l) => l.status === 'ACTIVE').length, 1, 'active loans');
 });
 await t('Day close refused while the cash handover is unverified', async () => no(await call(S.mgr, 'POST', '/day-close/submit-daily', { managerId: S.mgrA.id, branchId: S.branchA.id, closeDate: today }), 'close', [400]));
-await t('Manager B cannot verify manager A\'s handover', async () => no(await call(S.mgrBTok, 'PATCH', `/cash-handovers/${S.h1.id}/verify`, { verifiedAmount: 370 }), 'cross', [400, 403, 404]));
-await t('Manager verifies the ₹370 handover; verifying twice is refused', async () => {
-  const h = ok(await call(S.mgr, 'PATCH', `/cash-handovers/${S.h1.id}/verify`, { verifiedAmount: 370 }), 'verify');
-  same(h.status, 'VERIFIED', 'status'); eq(h.verifiedAmount, 370, 'verified amount');
-  no(await call(S.mgr, 'PATCH', `/cash-handovers/${S.h1.id}/verify`, { verifiedAmount: 370 }), 'again', [400]);
+await t('Manager B cannot verify manager A\'s handover', async () => no(await call(S.mgrBTok, 'PATCH', `/cash-handovers/${S.h1.id}/verify`, { verifiedAmount: 360 }), 'cross', [400, 403, 404]));
+await t('Manager verifies the ₹360 handover (a different counted amount is refused); verifying twice is refused', async () => {
+  no(await call(S.mgr, 'PATCH', `/cash-handovers/${S.h1.id}/verify`, { verifiedAmount: 350 }), 'short cash', [400]);
+  const h = ok(await call(S.mgr, 'PATCH', `/cash-handovers/${S.h1.id}/verify`, { verifiedAmount: 360 }), 'verify');
+  same(h.status, 'VERIFIED', 'status'); eq(h.verifiedAmount, 360, 'verified amount');
+  no(await call(S.mgr, 'PATCH', `/cash-handovers/${S.h1.id}/verify`, { verifiedAmount: 360 }), 'again', [400]);
 });
 await t('Expenses: ₹500 petrol kept, ₹75 added then deleted; ₹0 refused', async () => {
   ok(await call(S.mgr, 'POST', '/daily-expenses', { managerId: S.mgrA.id, branchId: S.branchA.id, category: 'PETROL', amount: 500, expenseDate: today, paidTo: 'Pump' }), 'petrol');
@@ -348,9 +351,9 @@ await t('Cash movements: ₹5,000 bank deposit and ₹100 cash-in kept; one dele
 });
 
 // Expected books for the day (manager A):
-// opening 100000; disbursed 10000+5000+100+8000+200 = 23300; collected 240+10+120 = 370;
+// opening 100000; disbursed 10000+5000+100+8000+200 = 23300; collected 240+120 = 360;
 // expenses 500; movements -5000 +100 = -4900; closing = 100000-23300+370-500-4900 = 71670
-const EXP = { opening: 100000, sent: 23300, received: 370, expenses: 500, movement: -4900 };
+const EXP = { opening: 100000, sent: 23300, received: 360, expenses: 500, movement: -4900 };
 EXP.closing = EXP.opening - EXP.sent + EXP.received - EXP.expenses + EXP.movement;
 await t(`Reconciliation preview: expected closing ₹${EXP.closing}`, async () => {
   const r = ok(await call(S.mgr, 'GET', '/accounting-ledger/reconciliation', null, { date: today }), 'recon');
@@ -420,7 +423,7 @@ await t('Books follow the correction: adjusting voucher posted, Loan Receivable 
   const net = (code) => mine.flatMap((x) => x.lines || []).filter((l) => l.accountCode === code).reduce((s, l) => s + Number(l.debit) - Number(l.credit), 0);
   // Loan receivable: +disbursed −principal collected (240−10 correction = 230, +120)
   eq(net('1200'), EXP.sent - (230 + 120), 'Loan Receivable net');
-  eq(-net('4100'), 10, 'Late fee income');
+  eq(-net('4100'), 0, 'Late fee income (none charged)');
   for (const x of mine) { const d = (x.lines || []).reduce((s, l) => s + Number(l.debit), 0); const c = (x.lines || []).reduce((s, l) => s + Number(l.credit), 0); eq(d, c, `voucher ${x.voucherNo}`); }
   return `adjustment ${adj[0].voucherNo}`;
 });
@@ -615,6 +618,7 @@ await t('Overdue classification: 40-day-old loan with 2 paid days → 38 DPD (SM
   const lend = async (c, ago) => { ok(await call(S.mgrBTok, 'POST', '/money-transactions', { type: 'SEND', shopOwnerId: c.id, managerId: S.mgrB.id, marketId: S.mB1.id, amount: 1000, paymentMode: 'CASH', entryDate: daysAgo(ago), totalDays: 10, totalReceivable: 1200, dailyInstallment: 120 }), 'lend'); return (await loanOf(c, S.mgrBTok))[0]; };
   const c1 = ok(await kycCust({ aadhaarNo: newAadhaar() }), 'c1'); const c2 = ok(await kycCust({ aadhaarNo: newAadhaar() }), 'c2');
   const l1 = await lend(c1, 40); const l2 = await lend(c2, 100);
+  S.npaCust = c2; S.npaLoan = l2;
   for (const ago of [40, 39]) {
     const e = ok(await call(S.agMulti, 'POST', '/money-transactions', { type: 'RECEIVE', shopOwnerId: c1.id, loanAccountId: l1.id, managerId: S.mgrB.id, marketId: S.mB1.id, amount: 120, paymentMode: 'CASH', entryDate: daysAgo(ago), status: 'PENDING' }), 'collect');
     ok(await call(S.mgrBTok, 'PATCH', `/money-transactions/${e.id}`, { status: 'COMPLETED' }), 'verify');
@@ -633,6 +637,81 @@ await t('Overdue classification: 40-day-old loan with 2 paid days → 38 DPD (SM
   return `job: ${JSON.stringify(run)}`;
 });
 await t('Agents cannot run classification', async () => no(await call(S.agMulti, 'POST', '/loan-risk/classify'), 'agent', [403]));
+
+// ======================================================================
+head('11. FULL PAYOFF, LATE CHARGE AFTER LOAN END, CASH MUST MATCH');
+const agentCollect = (token, c, loan, amount, extra = {}) => call(token, 'POST', '/money-transactions', { type: 'RECEIVE', shopOwnerId: c.id, loanAccountId: loan.id, managerId: S.mgrB.id, marketId: c.marketId, amount, paymentMode: 'CASH', entryDate: today, status: 'PENDING', ...extra });
+await t('Collecting more than the outstanding balance is refused', async () => {
+  // Customer 9 (section 9): ₹1,200 loan, ₹960 verified + ₹120 pending → ₹120 outstanding
+  const r = await agentCollect(S.agMulti, S.s1, S.ls1, 200, { isPayoff: true });
+  no(r, 'over', [400]);
+  if (!String(msg(r)).includes('120.00')) throw new Error('message should show outstanding 120.00: ' + msg(r));
+});
+await t('Full payoff mid-loan: same day as an installment, exact balance only, loan closes when verified', async () => {
+  const c = ok(await custB(31, S.mB1.id), 'customer');
+  ok(await call(S.mgrBTok, 'POST', '/money-transactions', { type: 'SEND', shopOwnerId: c.id, managerId: S.mgrB.id, marketId: S.mB1.id, amount: 1000, paymentMode: 'CASH', entryDate: today, totalDays: 10, totalReceivable: 1200, dailyInstallment: 120 }), 'loan');
+  const loan = (await loanOf(c, S.mgrBTok))[0];
+  const first = ok(await agentCollect(S.agMulti, c, loan, 120), 'installment');
+  no(await agentCollect(S.agMulti, c, loan, 1000, { isPayoff: true }), 'payoff not exact', [400]);
+  const payoff = ok(await agentCollect(S.agMulti, c, loan, 1080, { isPayoff: true }), 'payoff');
+  same(payoff.purpose, 'Loan full payoff', 'purpose');
+  for (const e of [first, payoff]) ok(await call(S.mgrBTok, 'PATCH', `/money-transactions/${e.id}`, { status: 'COMPLETED' }), 'verify');
+  const after = (await loanOf(c, S.mgrBTok))[0];
+  same(after.status, 'CLOSED', 'loan status after payoff'); eq(after.stats.remainingBalance, 0, 'remaining');
+  no(await agentCollect(S.agMulti, c, after, 10), 'collect on closed loan', [400]);
+});
+await t('Late charge: refused before loan end + 8 days and on gap days; allowed after; does not reduce balance', async () => {
+  // Loan l2 from section 10 started 100 days ago, 10 days → ended 91 days ago
+  const c2 = S.npaCust; const l2 = S.npaLoan;
+  no(await agentCollect(S.agMulti, S.s1, S.ls1, 120, { latePaymentCharge: 50, isPayoff: true }), 'loan ends today', [400]);
+  no(await agentCollect(S.agMulti, c2, l2, 0, { isGap: true, notes: 'closed', latePaymentCharge: 50 }), 'gap + late', [400]);
+  const e = ok(await agentCollect(S.agMulti, c2, l2, 120, { latePaymentCharge: 50 }), 'late allowed');
+  eq(e.latePaymentCharge, 50, 'late recorded');
+  ok(await call(S.mgrBTok, 'PATCH', `/money-transactions/${e.id}`, { status: 'COMPLETED' }), 'verify');
+  const st = (await loanOf(c2, S.mgrBTok))[0].stats;
+  eq(st.remainingBalance, 1080, 'balance reduced by installment only'); eq(st.lateFees, 50, 'late fees reported separately');
+  S.lateEntry = e;
+});
+await t('Handover must match collections; reject → resubmit; correction after submit forces reject', async () => {
+  const r = await login(mail('agentmulti'));
+  const todays = ok(await call(r.accessToken, 'GET', '/money-transactions', null, { startDate: today, endDate: today }), 'today');
+  const due = todays.filter((x) => !x.isGap && ['PENDING', 'COMPLETED'].includes(x.status)).reduce((sum, x) => sum + Number(x.amount) + Number(x.latePaymentCharge || 0), 0);
+  no(await call(r.accessToken, 'POST', '/cash-handovers', { submittedAmount: due - 1, handoverDate: today }), 'short', [400]);
+  const h = ok(await call(r.accessToken, 'POST', '/cash-handovers', { submittedAmount: due, handoverDate: today }), 'submit');
+  ok(await call(S.mgrBTok, 'PATCH', `/cash-handovers/${h.id}/reject`, { notes: 'Recount' }), 'reject');
+  const again = ok(await call(r.accessToken, 'POST', '/cash-handovers', { submittedAmount: due, handoverDate: today }), 'resubmit');
+  same(again.id, h.id, 'same handover record'); same(again.status, 'SUBMITTED', 'status');
+  // Manager corrects a pending entry after the handover → verification must stop
+  const pend = todays.find((x) => x.status === 'PENDING' && !x.isGap && Number(x.amount) >= 20);
+  ok(await call(S.mgrBTok, 'PATCH', `/money-transactions/${pend.id}`, { amount: Number(pend.amount) - 10 }), 'correct entry');
+  no(await call(S.mgrBTok, 'PATCH', `/cash-handovers/${h.id}/verify`, {}), 'verify after change', [400]);
+  ok(await call(S.mgrBTok, 'PATCH', `/cash-handovers/${h.id}/reject`, { notes: 'Entry corrected' }), 'reject 2');
+  ok(await call(r.accessToken, 'POST', '/cash-handovers', { submittedAmount: due - 10, handoverDate: today }), 'resubmit corrected');
+  const v = ok(await call(S.mgrBTok, 'PATCH', `/cash-handovers/${h.id}/verify`, {}), 'verify');
+  same(v.status, 'VERIFIED', 'verified'); eq(v.verifiedAmount, due - 10, 'verified amount');
+  S.agMultiDue = due - 10;
+});
+await t('Day close is refused while an agent\'s cash is not matched, and succeeds once it is', async () => {
+  // Verify every pending entry of manager B today
+  const pending = ok(await call(S.mgrBTok, 'GET', '/money-transactions', null, { type: 'RECEIVE', status: 'PENDING', startDate: today, endDate: today }), 'pending');
+  for (const e of pending) ok(await call(S.mgrBTok, 'PATCH', `/money-transactions/${e.id}`, { status: 'COMPLETED', ...(e.isGap ? { notes: e.notes || 'gap' } : {}) }), 'verify');
+  // A second agent collects and does not hand over
+  const ag = ok(await call(S.mgrBTok, 'POST', '/agents', { fullName: 'Agent R', email: mail('agentr'), password: PW, managerId: S.mgrB.id, marketIds: [S.mB2.id] }), 'agent');
+  const tokR = (await login(mail('agentr'))).accessToken;
+  const c = ok(await custB(41, S.mB2.id), 'customer');
+  ok(await call(S.mgrBTok, 'POST', '/money-transactions', { type: 'SEND', shopOwnerId: c.id, managerId: S.mgrB.id, marketId: S.mB2.id, amount: 500, paymentMode: 'CASH', entryDate: today, totalDays: 5, totalReceivable: 600, dailyInstallment: 120 }), 'loan');
+  const loan = (await loanOf(c, S.mgrBTok))[0];
+  const e = ok(await call(tokR, 'POST', '/money-transactions', { type: 'RECEIVE', shopOwnerId: c.id, loanAccountId: loan.id, managerId: S.mgrB.id, marketId: S.mB2.id, amount: 120, paymentMode: 'CASH', entryDate: today, status: 'PENDING' }), 'collect');
+  ok(await call(S.mgrBTok, 'PATCH', `/money-transactions/${e.id}`, { status: 'COMPLETED' }), 'verify');
+  const blocked = await call(S.mgrBTok, 'POST', '/day-close/submit-daily', { managerId: S.mgrB.id, branchId: S.branchB.id, closeDate: today });
+  no(blocked, 'close with unmatched cash', [400]);
+  if (!/Agent cash does not match/.test(msg(blocked)) || !/Agent R/.test(msg(blocked))) throw new Error('message should name Agent R: ' + msg(blocked));
+  const h = ok(await call(tokR, 'POST', '/cash-handovers', { submittedAmount: 120, handoverDate: today }), 'handover');
+  ok(await call(S.mgrBTok, 'PATCH', `/cash-handovers/${h.id}/verify`, {}), 'verify handover');
+  const close = ok(await call(S.mgrBTok, 'POST', '/day-close/submit-daily', { managerId: S.mgrB.id, branchId: S.branchB.id, closeDate: today }), 'close');
+  same(close.status, 'SUBMITTED', 'close status');
+  return `closed with closing cash ₹${close.handoverAmount}`;
+});
 
 // ======================================================================
 const failed = results.filter((r) => !r.ok);

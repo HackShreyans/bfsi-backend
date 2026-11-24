@@ -4,7 +4,7 @@ import { PrismaService } from '../shared/prisma.service';
 import { CreateMoneyTransactionDto } from './dto/create-money-transaction.dto';
 import { FilterMoneyTransactionsDto } from './dto/filter-money-transactions.dto';
 import { UpdateMoneyTransactionDto } from './dto/update-money-transaction.dto';
-import { businessDateKey, assertNotFutureDate } from '../common/business-date';
+import { businessDateKey, assertNotFutureDate, addDaysToKey, inputDateKey, LATE_CHARGE_GRACE_DAYS } from '../common/business-date';
 import { AccountingLedgerService } from '../accounting-ledger/accounting-ledger.service';
 import { agentMarketIds } from '../common/agent-markets';
 import { nextSequence } from '../common/sequence';
@@ -61,6 +61,64 @@ export class MoneyTransactionsService {
     }
   }
 
+  /**
+   * Repayment-collection rules (used by create, manager edit/verify and approved corrections):
+   * - no collections on a closed loan; loan must belong to the customer
+   * - amount can never exceed the outstanding balance (pending entries count, so the
+   *   last installment cannot be collected twice)
+   * - a full payoff must equal the outstanding balance exactly
+   * - late charge is extra (never reduces the balance) and allowed only from
+   *   LATE_CHARGE_GRACE_DAYS days after the loan end date
+   */
+  private async assertCollectionLimits(params: {
+    loanAccountId?: number | null;
+    shopOwnerId?: number;
+    amount: number;
+    lateCharge: number;
+    isGap: boolean;
+    entryDate: string | Date;
+    excludeId?: number;
+    isPayoff?: boolean;
+    requireActive?: boolean;
+  }) {
+    if (!params.loanAccountId) throw new BadRequestException('A loan account is required for repayment collection.');
+    const loan = await this.prisma.loanAccount.findUnique({ where: { id: params.loanAccountId } });
+    if (!loan) throw new NotFoundException('Loan account not found.');
+    if (params.shopOwnerId && loan.shopOwnerId !== params.shopOwnerId) throw new BadRequestException('This loan account does not belong to the selected customer.');
+    if (params.requireActive && loan.status !== 'ACTIVE') {
+      throw new BadRequestException(`Loan ${loan.accountNo} is ${loan.status.toLowerCase()}. No more collections can be recorded on it.`);
+    }
+    const collected = await this.prisma.moneyTransaction.aggregate({
+      where: {
+        loanAccountId: loan.id,
+        type: 'RECEIVE',
+        isGap: false,
+        status: { in: ['PENDING', 'COMPLETED'] },
+        ...(params.excludeId ? { id: { not: params.excludeId } } : {}),
+      },
+      _sum: { amount: true },
+    });
+    const outstanding = Math.round((Number(loan.totalReceivable || 0) - Number(collected._sum.amount || 0)) * 100) / 100;
+    if (!params.isGap) {
+      if (params.amount > outstanding + 0.005) {
+        throw new BadRequestException(`Amount ${this.money(params.amount)} is more than the outstanding balance ${this.money(Math.max(0, outstanding))} on ${loan.accountNo}.`);
+      }
+      if (params.isPayoff && Math.abs(params.amount - outstanding) > 0.005) {
+        throw new BadRequestException(`A full payoff must be exactly the outstanding balance ${this.money(Math.max(0, outstanding))}.`);
+      }
+    }
+    if (params.lateCharge > 0) {
+      if (params.isGap) throw new BadRequestException('A gap day cannot carry a late charge.');
+      if (!loan.maturityDate) throw new BadRequestException('This loan has no end date, so a late charge cannot be added.');
+      const loanEnd = businessDateKey(loan.maturityDate);
+      const allowedFrom = addDaysToKey(loanEnd, LATE_CHARGE_GRACE_DAYS);
+      if (inputDateKey(params.entryDate) < allowedFrom) {
+        throw new BadRequestException(`Late charge is allowed only from ${allowedFrom} (${LATE_CHARGE_GRACE_DAYS} days after the loan end date ${loanEnd}).`);
+      }
+    }
+    return { loan, outstanding };
+  }
+
   private async ensureAgentCanCollectMarket(agentId: number | undefined, marketId: number, managerId: number) {
     if (!agentId) return;
     const agent = await this.prisma.agent.findFirst({
@@ -82,8 +140,9 @@ export class MoneyTransactionsService {
       where: { loanAccountId, type: 'RECEIVE', isGap: false, status: 'COMPLETED' },
       _sum: { amount: true, latePaymentCharge: true },
     });
-    const paid = Number(collected._sum.amount || 0) + Number(collected._sum.latePaymentCharge || 0);
-    if (paid >= Number(loan.totalReceivable || 0)) {
+    // Late charges are extra income; only installment amounts repay the loan.
+    const paid = Number(collected._sum.amount || 0);
+    if (paid >= Number(loan.totalReceivable || 0) - 0.005) {
       await tx.loanAccount.update({ where: { id: loanAccountId }, data: { status: 'CLOSED' } });
       await tx.auditLog.create({
         data: {
@@ -100,8 +159,9 @@ export class MoneyTransactionsService {
     const prefix = dto.type === 'SEND' ? 'SM' : 'RM';
     const {
       amount, dailyInstallment, totalDays, totalReceivable, latePaymentCharge = 0,
-      processingFee = 0, otherCharges = 0, kfsAcknowledgedAt, ...transactionDto
+      processingFee = 0, otherCharges = 0, kfsAcknowledgedAt, isPayoff, ...transactionDto
     } = dto;
+    if (isPayoff) transactionDto.purpose = 'Loan full payoff';
 
     if (dto.type === 'SEND' && !dto.loanAccountId && (!dailyInstallment || !totalDays || !totalReceivable)) {
       throw new BadRequestException('Total receivable, daily collection amount, and total days are required for first loan amount.');
@@ -144,8 +204,23 @@ export class MoneyTransactionsService {
       throw new BadRequestException('Late payment charge can only be added to repayment collections.');
     }
 
+    if (dto.type === 'RECEIVE') {
+      await this.assertCollectionLimits({
+        loanAccountId: dto.loanAccountId,
+        shopOwnerId: dto.shopOwnerId,
+        amount,
+        lateCharge: latePaymentCharge,
+        isGap: Boolean(dto.isGap),
+        entryDate: dto.entryDate,
+        isPayoff: Boolean(isPayoff),
+        requireActive: true,
+      });
+    }
+    if (isPayoff && (dto.type !== 'RECEIVE' || dto.isGap)) throw new BadRequestException('Only a repayment collection can be a full payoff.');
+
     await this.ensureDayOpen(dto.managerId, dto.entryDate, dto.marketId);
-    await this.ensureNoDuplicateCollection(dto);
+    // A full payoff is allowed even when today's installment was already recorded.
+    if (!isPayoff) await this.ensureNoDuplicateCollection(dto);
     if (dto.type === 'RECEIVE') await this.ensureAgentCanCollectMarket(dto.agentId, dto.marketId, dto.managerId);
 
     return this.prisma.$transaction(async (tx) => {
@@ -383,6 +458,16 @@ export class MoneyTransactionsService {
     const isGap = dto.isGap ?? existing.isGap;
     const paymentMode = dto.paymentMode ?? existing.paymentMode;
     const latePaymentCharge = dto.latePaymentCharge ?? Number(existing.latePaymentCharge || 0);
+    if (existing.type === 'RECEIVE' && (dto.amount !== undefined || dto.latePaymentCharge !== undefined || dto.isGap !== undefined || dto.entryDate !== undefined)) {
+      await this.assertCollectionLimits({
+        loanAccountId: existing.loanAccountId,
+        amount: (dto.isGap ?? existing.isGap) ? 0 : amount,
+        lateCharge: (dto.isGap ?? existing.isGap) ? 0 : latePaymentCharge,
+        isGap: dto.isGap ?? existing.isGap,
+        entryDate: dto.entryDate ?? existing.entryDate,
+        excludeId: id,
+      });
+    }
 
     if (existing.type === 'SEND' && amount <= 0) {
       throw new BadRequestException('Loan disbursement amount must be greater than zero.');
@@ -622,6 +707,16 @@ export class MoneyTransactionsService {
     if (!existing) throw new NotFoundException('Money transaction not found.');
     const amount = dto.amount ?? Number(existing.amount);
     const isGap = dto.isGap ?? existing.isGap;
+    if (existing.type === 'RECEIVE') {
+      await this.assertCollectionLimits({
+        loanAccountId: existing.loanAccountId,
+        amount: isGap ? 0 : amount,
+        lateCharge: isGap ? 0 : dto.latePaymentCharge ?? Number(existing.latePaymentCharge || 0),
+        isGap,
+        entryDate: dto.entryDate ?? existing.entryDate,
+        excludeId: id,
+      });
+    }
     const transactionData: Prisma.MoneyTransactionUpdateInput = {
       ...(dto.amount !== undefined ? { amount: this.money(dto.amount) } : {}),
       ...(dto.latePaymentCharge !== undefined ? { latePaymentCharge: this.money(dto.latePaymentCharge) } : {}),

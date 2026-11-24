@@ -179,6 +179,28 @@ export class DayCloseService {
     if (!entries && !snapshotExpenses.length && !movements.length) throw new BadRequestException('No entries, expenses, or cash movements found for this day.');
     if (pendingAgentEntries) throw new BadRequestException(`Verify ${pendingAgentEntries} pending agent collection${pendingAgentEntries === 1 ? '' : 's'} before day close.`);
     if (pendingHandovers) throw new BadRequestException(`Verify or reject ${pendingHandovers} pending agent cash handover${pendingHandovers === 1 ? '' : 's'} before final day close.`);
+    // Every agent who collected cash today must have a verified handover that matches it exactly.
+    const agentCash = await this.prisma.moneyTransaction.groupBy({
+      by: ['agentId'],
+      where: { ...transactionScope, type: 'RECEIVE', isGap: false, agentId: { not: null }, status: { in: ['PENDING', 'COMPLETED'] } },
+      _sum: { amount: true, latePaymentCharge: true },
+    });
+    const unmatched: string[] = [];
+    for (const row of agentCash) {
+      const collectedCash = Math.round((Number(row._sum.amount || 0) + Number(row._sum.latePaymentCharge || 0)) * 100) / 100;
+      if (collectedCash <= 0) continue;
+      const handover = await this.prisma.agentCashHandover.findFirst({
+        where: { agentId: row.agentId!, handoverDate: { gte: start, lte: end } },
+        include: { agent: { include: { user: true } } },
+      });
+      const agentName = handover?.agent.user.fullName || (await this.prisma.agent.findUnique({ where: { id: row.agentId! }, include: { user: true } }))?.user.fullName || `Agent ${row.agentId}`;
+      if (!handover || handover.status !== 'VERIFIED') {
+        unmatched.push(`${agentName}: collected ${this.money(collectedCash)}, handover ${handover ? handover.status.toLowerCase() : 'not submitted'}`);
+      } else if (Math.abs(Number(handover.verifiedAmount || 0) - collectedCash) > 0.005) {
+        unmatched.push(`${agentName}: collected ${this.money(collectedCash)}, verified cash ${this.money(Number(handover.verifiedAmount || 0))}`);
+      }
+    }
+    if (unmatched.length) throw new BadRequestException(`Agent cash does not match collections. ${unmatched.join('; ')}.`);
     if (existingClose?.status === 'APPROVED') throw new BadRequestException('This day close is already approved by admin.');
 
     const movementNet = (items: Array<{ type: CashMovementType; amount: Prisma.Decimal }>) => items.reduce(

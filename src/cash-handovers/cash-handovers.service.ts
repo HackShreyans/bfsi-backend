@@ -77,6 +77,17 @@ export class CashHandoversService {
     return this.prisma.agentCashHandover.findMany({ where, orderBy: { handoverDate: 'desc' }, include: this.include });
   }
 
+  /** Cash an agent must hand over for a day: all collections + late charges (pending or verified). */
+  private async agentCollectedTotal(agentId: number, start: Date, end: Date) {
+    const collected = await this.prisma.moneyTransaction.aggregate({
+      where: { agentId, type: 'RECEIVE', isGap: false, status: { in: ['PENDING', 'COMPLETED'] }, entryDate: { gte: start, lte: end } },
+      _sum: { amount: true, latePaymentCharge: true },
+    });
+    const installments = Number(collected._sum.amount || 0);
+    const lateCharges = Number(collected._sum.latePaymentCharge || 0);
+    return { installments, lateCharges, total: Math.round((installments + lateCharges) * 100) / 100 };
+  }
+
   async submit(body: { submittedAmount: number; handoverDate: string; notes?: string }, user: any) {
     assertNotFutureDate(body.handoverDate, 'Handover date');
     const agent = await this.prisma.agent.findFirst({ where: { userId: user.id, isActive: true }, include: { user: true, market: true, manager: { include: { user: true } } } });
@@ -85,29 +96,38 @@ export class CashHandoversService {
     const existingHandover = await this.prisma.agentCashHandover.findFirst({
       where: { agentId: agent.id, handoverDate: { gte: start, lte: end } },
     });
-    if (existingHandover) {
+    if (existingHandover && existingHandover.status !== 'REJECTED') {
       throw new BadRequestException('Cash handover already submitted for this date. It cannot be submitted again.');
     }
-    const collected = await this.prisma.moneyTransaction.aggregate({
-      where: { agentId: agent.id, type: 'RECEIVE', isGap: false, status: { in: ['PENDING', 'COMPLETED'] }, entryDate: { gte: start, lte: end } },
-      _sum: { amount: true, latePaymentCharge: true },
-    });
-    const expectedAmount = Number(collected._sum.amount || 0) + Number(collected._sum.latePaymentCharge || 0);
-    const submittedAmount = Number(body.submittedAmount || 0);
-    const handover = await this.prisma.agentCashHandover.create({
-      data: {
-        agentId: agent.id,
-        managerId: agent.managerId,
-        marketId: agent.marketId,
-        agentUserId: user.id,
-        handoverDate: start,
-        expectedAmount: this.money(expectedAmount),
-        submittedAmount: this.money(submittedAmount),
-        difference: this.money(expectedAmount - submittedAmount),
-        notes: body.notes,
-      },
-      include: this.include,
-    });
+    const due = await this.agentCollectedTotal(agent.id, start, end);
+    const expectedAmount = due.total;
+    const submittedAmount = Math.round(Number(body.submittedAmount || 0) * 100) / 100;
+    // Cash handed over must match what was collected, to the paisa.
+    if (Math.abs(submittedAmount - expectedAmount) > 0.005) {
+      throw new BadRequestException(
+        `Handover must equal today's collections: ${this.money(expectedAmount)} (installments ${this.money(due.installments)} + late charges ${this.money(due.lateCharges)}). You entered ${this.money(submittedAmount)}.`,
+      );
+    }
+    const data = {
+      managerId: agent.managerId,
+      marketId: agent.marketId,
+      agentUserId: user.id,
+      expectedAmount: this.money(expectedAmount),
+      submittedAmount: this.money(submittedAmount),
+      difference: this.money(0),
+      notes: body.notes,
+    };
+    // After a rejection the agent resubmits on the same record (one handover per agent per day).
+    const handover = existingHandover
+      ? await this.prisma.agentCashHandover.update({
+          where: { id: existingHandover.id },
+          data: { ...data, status: 'SUBMITTED', verifiedAmount: null, verifiedById: null, verifiedAt: null },
+          include: this.include,
+        })
+      : await this.prisma.agentCashHandover.create({
+          data: { ...data, agentId: agent.id, handoverDate: start },
+          include: this.include,
+        });
     await this.prisma.notification.create({
       data: {
         userId: agent.manager.userId,
@@ -126,7 +146,17 @@ export class CashHandoversService {
     const manager = await this.prisma.manager.findFirst({ where: { userId: user.id } });
     if (!manager || manager.id !== handover.managerId) throw new BadRequestException('Only assigned manager can verify this handover.');
     await this.ensureDayNotFinalized(handover.managerId, handover.handoverDate, handover.marketId);
-    const verifiedAmount = Number(body.verifiedAmount || 0);
+    const submitted = Number(handover.submittedAmount || 0);
+    const verifiedAmount = body.verifiedAmount === undefined || body.verifiedAmount === null ? submitted : Math.round(Number(body.verifiedAmount) * 100) / 100;
+    // Collections may have been corrected after the handover: it must still match.
+    const { start, end } = this.dayRange(new Date(handover.handoverDate).toISOString());
+    const current = await this.agentCollectedTotal(handover.agentId, start, end);
+    if (Math.abs(current.total - submitted) > 0.005) {
+      throw new BadRequestException(`Collections changed after this handover (now ${this.money(current.total)}, handover ${this.money(submitted)}). Reject it so the agent resubmits the correct amount.`);
+    }
+    if (Math.abs(verifiedAmount - submitted) > 0.005) {
+      throw new BadRequestException(`Cash counted ${this.money(verifiedAmount)} does not match the handover ${this.money(submitted)}. Reject the handover and resolve the difference with the agent.`);
+    }
     const updated = await this.prisma.agentCashHandover.update({
       where: { id },
       data: {

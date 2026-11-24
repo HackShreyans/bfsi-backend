@@ -132,4 +132,9 @@ export class CreateMoneyTransactionDto {
   @IsOptional()
   @IsEnum(TransactionStatusDto)
   status?: TransactionStatusDto;
+
+  @ApiPropertyOptional({ example: false, description: 'Customer pays the full outstanding balance now; the loan closes after verification.' })
+  @IsOptional()
+  @IsBoolean()
+  isPayoff?: boolean;
 }

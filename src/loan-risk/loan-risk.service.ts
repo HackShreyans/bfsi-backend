@@ -66,7 +66,8 @@ export class LoanRiskService implements OnModuleInit, OnModuleDestroy {
       let newNpa = 0;
       for (const loan of loans) {
         const row = sums.find((item) => item.loanAccountId === loan.id);
-        const paid = Number(row?._sum.amount || 0) + Number(row?._sum.latePaymentCharge || 0);
+        // Late charges are extra and do not repay installments.
+        const paid = Number(row?._sum.amount || 0);
         const result = delinquency({
           receivable: Number(loan.totalReceivable || 0),
           daily: Number(loan.dailyInstallment || 0),

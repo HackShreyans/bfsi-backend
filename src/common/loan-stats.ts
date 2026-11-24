@@ -21,7 +21,7 @@ export type LoanStats = RepaymentScore & {
   pendingAmount: number;
   collectedAmount: number; // verified collections (principal + interest)
   lateFees: number; // verified late payment charges
-  remainingBalance: number; // total repayable − collected − late fees (same rule as loan auto-close)
+  remainingBalance: number; // total repayable − collected installments (late charges are extra; same rule as loan auto-close)
   installmentsLeft: number; // remaining balance ÷ daily installment, rounded up
   daysElapsed: number; // calendar days since start (day 1 = start date), capped at tenure
   daysToMaturity: number | null;
@@ -87,7 +87,7 @@ export async function loadLoanStats(prisma: PrismaService, loans: LoanLike[]) {
     const lateFees = round2(paid.reduce((sum, row) => sum + Number(row._sum.latePaymentCharge || 0), 0));
     const receivable = Number(loan.totalReceivable || 0);
     const daily = Number(loan.dailyInstallment || 0);
-    const remainingBalance = round2(Math.max(0, receivable - collectedAmount - lateFees));
+    const remainingBalance = round2(Math.max(0, receivable - collectedAmount));
     const start = dayNumber(businessDateKey(loan.startDate));
     const maturity = loan.maturityDate ? dayNumber(businessDateKey(loan.maturityDate)) : null;
     stats.set(loan.id, {
@@ -100,8 +100,8 @@ export async function loadLoanStats(prisma: PrismaService, loans: LoanLike[]) {
       installmentsLeft: daily > 0 ? Math.ceil(round2(remainingBalance / daily)) : 0,
       daysElapsed: Math.max(0, Math.min(loan.totalDays, today - start + 1)),
       daysToMaturity: maturity === null ? null : Math.max(0, maturity - today),
-      progressPercent: receivable > 0 ? Math.min(100, Math.round(((collectedAmount + lateFees) / receivable) * 1000) / 10) : 0,
-      ...delinquency({ receivable, daily, totalDays: loan.totalDays, startDay: start, today, paid: collectedAmount + lateFees, active: (loan.status ?? 'ACTIVE') === 'ACTIVE' }),
+      progressPercent: receivable > 0 ? Math.min(100, Math.round((collectedAmount / receivable) * 1000) / 10) : 0,
+      ...delinquency({ receivable, daily, totalDays: loan.totalDays, startDay: start, today, paid: collectedAmount, active: (loan.status ?? 'ACTIVE') === 'ACTIVE' }),
       pricing: loanPricing({
         principal: Number(loan.principalAmount || 0),
         receivable,
