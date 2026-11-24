@@ -516,6 +516,50 @@ await t('Manager B can still verify the B2 entry (agent was assigned when it was
 });
 
 // ======================================================================
+head('9. CUSTOMER STATS & REPAYMENT SCORE (same for agent and manager)');
+const daysAgo = (n) => addDays(today, -n);
+await t('Manager B lends ₹1,000 → ₹1,200 over 10 days, disbursed 9 days ago', async () => {
+  ok(await call(S.mgrBTok, 'PATCH', `/agents/${S.agB.id}`, { marketIds: [S.mB1.id, S.mB2.id] }), 'restore markets');
+  S.s1 = ok(await custB(9, S.mB1.id), 'customer');
+  ok(await call(S.mgrBTok, 'POST', '/money-transactions', { type: 'SEND', shopOwnerId: S.s1.id, managerId: S.mgrB.id, marketId: S.mB1.id, amount: 1000, paymentMode: 'CASH', entryDate: daysAgo(9), totalDays: 10, totalReceivable: 1200, dailyInstallment: 120, kfsAcknowledgedAt: new Date().toISOString() }), 'loan');
+  S.ls1 = (await loanOf(S.s1, S.mgrBTok))[0];
+});
+await t('Agent records 8 paid days + 1 gap day (verified) and 1 entry still pending', async () => {
+  const entry = (n, extra = {}) => call(S.agMulti, 'POST', '/money-transactions', { type: 'RECEIVE', shopOwnerId: S.s1.id, loanAccountId: S.ls1.id, managerId: S.mgrB.id, marketId: S.mB1.id, amount: 120, paymentMode: 'CASH', entryDate: daysAgo(n), collectionDay: 10 - n, status: 'PENDING', ...extra });
+  const ids = [];
+  for (const n of [9, 8, 7, 6, 5, 4, 3, 2]) ids.push(ok(await entry(n), `day -${n}`).id);
+  ids.push(ok(await entry(1, { amount: 0, isGap: true, notes: 'Shop closed' }), 'gap').id);
+  for (const id of ids) ok(await call(S.mgrBTok, 'PATCH', `/money-transactions/${id}`, { status: 'COMPLETED', ...(id === ids[8] ? { notes: 'Shop closed' } : {}) }), 'verify');
+  S.pendingToday = ok(await entry(0), 'pending today');
+});
+await t('Stats are exact: 8 paid, 1 gap, 11.1% gap → POOR 345, ₹960 collected, ₹240 left, 2 installments', async () => {
+  const d = ok(await call(S.mgrBTok, 'GET', `/shop-owners/${S.s1.id}`), 'detail');
+  const st = d.loanAccounts.find((l) => l.id === S.ls1.id).stats;
+  same(st.paidDays, 8, 'paid days'); same(st.gapDays, 1, 'gap days'); eq(st.gapPercent, 11.1, 'gap %');
+  same(st.band, 'POOR', 'band'); same(st.score, 345, 'score');
+  same(st.pendingCount, 1, 'pending count'); eq(st.pendingAmount, 120, 'pending amount');
+  eq(st.collectedAmount, 960, 'collected'); eq(st.remainingBalance, 240, 'remaining'); same(st.installmentsLeft, 2, 'installments left');
+  same(st.daysElapsed, 10, 'days elapsed'); same(st.daysToMaturity, 0, 'days to maturity'); eq(st.progressPercent, 80, 'progress %');
+  same(d.repayment.band, 'POOR', 'customer band');
+  if (!(d.collectionAgents || []).some((a) => a.id === S.agB.id)) throw new Error('collecting agent not listed for the customer market');
+  return `score ${st.score} ${st.band}`;
+});
+await t('Agent sees exactly the same stats and score as the manager', async () => {
+  const m = ok(await call(S.mgrBTok, 'GET', `/shop-owners/${S.s1.id}`), 'manager');
+  const a = ok(await call(S.agMulti, 'GET', `/shop-owners/${S.s1.id}`), 'agent');
+  same(JSON.stringify(a.loanAccounts[0].stats), JSON.stringify(m.loanAccounts[0].stats), 'loan stats');
+  same(JSON.stringify(a.repayment), JSON.stringify(m.repayment), 'customer score');
+  const list = ok(await call(S.agMulti, 'GET', '/shop-owners'), 'agent list');
+  const row = list.find((c) => c.id === S.s1.id);
+  same(row.loanAccounts[0].stats.score, 345, 'list score');
+});
+await t('A customer with no verified days shows NEW (no score)', async () => {
+  const fresh = ok(await custB(10, S.mB1.id), 'fresh');
+  const d = ok(await call(S.mgrBTok, 'GET', `/shop-owners/${fresh.id}`), 'detail');
+  same(d.repayment.band, 'NEW', 'band'); same(d.repayment.score, null, 'score');
+});
+
+// ======================================================================
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} passed`);
 if (failed.length) { console.log('\nFAILURES'); failed.forEach((f) => console.log(`- [${f.section}] ${f.name}: ${f.error}`)); }

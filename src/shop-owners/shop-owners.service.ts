@@ -4,6 +4,7 @@ import { CreateLoanAccountDto } from './dto/create-loan-account.dto';
 import { CreateShopOwnerDto } from './dto/create-shop-owner.dto';
 import { UpdateShopOwnerDto } from './dto/update-shop-owner.dto';
 import { agentMarketIds } from '../common/agent-markets';
+import { loadCustomerScores, loadLoanStats } from '../common/loan-stats';
 
 @Injectable()
 export class ShopOwnersService {
@@ -22,8 +23,22 @@ export class ShopOwnersService {
     return this.prisma.shopOwner.create({ data: this.customerData(dto) as any, include: { market: true, manager: { include: { user: true } } } });
   }
 
-  list(filters: { marketId?: number; marketIds?: number[]; managerId?: number }) {
-    return this.prisma.shopOwner.findMany({
+  /** Adds repayment stats to each loan and a repayment score to each customer. */
+  private async withStats<T extends { id: number; loanAccounts?: any[] }>(owners: T[]) {
+    const loans = owners.flatMap((owner) => owner.loanAccounts || []);
+    const [loanStats, scores] = await Promise.all([
+      loadLoanStats(this.prisma, loans),
+      loadCustomerScores(this.prisma, owners.map((owner) => owner.id)),
+    ]);
+    return owners.map((owner) => ({
+      ...owner,
+      repayment: scores.get(owner.id),
+      loanAccounts: (owner.loanAccounts || []).map((loan) => ({ ...loan, stats: loanStats.get(loan.id) })),
+    }));
+  }
+
+  async list(filters: { marketId?: number; marketIds?: number[]; managerId?: number }) {
+    const owners = await this.prisma.shopOwner.findMany({
       where: {
         ...(filters.marketId ? { marketId: filters.marketId } : filters.marketIds ? { marketId: { in: filters.marketIds } } : {}),
         ...(filters.managerId ? { managerId: filters.managerId } : {}),
@@ -35,6 +50,7 @@ export class ShopOwnersService {
         loanAccounts: { orderBy: { createdAt: 'desc' }, take: 1 },
       },
     });
+    return this.withStats(owners);
   }
 
   async listForUser(user: any, filters: { marketId?: number; managerId?: number }) {
@@ -59,8 +75,8 @@ export class ShopOwnersService {
     return this.list(filters);
   }
 
-  findOne(id: number) {
-    return this.prisma.shopOwner.findUnique({
+  async findOne(id: number) {
+    const owner = await this.prisma.shopOwner.findUnique({
       where: { id },
       include: {
         market: { include: { branch: true } },
@@ -69,6 +85,14 @@ export class ShopOwnersService {
         moneyTransactions: { orderBy: { entryDate: 'desc' }, include: { agent: { include: { user: true } }, manager: { include: { user: true } } } },
       },
     });
+    if (!owner) return owner;
+    const [withStats] = await this.withStats([owner]);
+    // Agents who collect in this customer's market (primary or additional assignment).
+    const agents = await this.prisma.agent.findMany({
+      where: { isActive: true, OR: [{ marketId: owner.marketId }, { markets: { some: { marketId: owner.marketId } } }] },
+      select: { id: true, user: { select: { fullName: true, phone: true } } },
+    });
+    return { ...withStats, collectionAgents: agents.map((agent) => ({ id: agent.id, name: agent.user.fullName, phone: agent.user.phone })) };
   }
 
   async findOneForUser(id: number, user: any) {
