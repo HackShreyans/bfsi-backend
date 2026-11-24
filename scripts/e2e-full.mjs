@@ -714,6 +714,50 @@ await t('Day close is refused while an agent\'s cash is not matched, and succeed
 });
 
 // ======================================================================
+head('12. HEAD-OFFICE VIEWS: CASH CONTROL AND LOANS AT RISK');
+await t('Rejections are kept across resubmissions (handover from section 11 was rejected twice)', async () => {
+  const list = ok(await call(S.mgrBTok, 'GET', '/cash-handovers', null, { startDate: today, endDate: today }), 'handovers');
+  const h = list.find((x) => x.agentId === S.agB.id);
+  same(h.rejectionCount, 2, 'rejection count'); same(h.status, 'VERIFIED', 'status');
+  if (!h.lastRejectionNote) throw new Error('last rejection note missing');
+});
+await t('Admin cash-control report: per-agent collected = verified, rejections counted, all branches', async () => {
+  const rep = ok(await call(S.admin, 'GET', '/cash-handovers/summary', null, { startDate: today, endDate: today }), 'summary');
+  const multi = rep.agents.find((a) => a.agentId === S.agB.id);
+  const agentA = rep.agents.find((a) => a.agentId === S.ag1.id);
+  if (!multi || !agentA) throw new Error('agents from both branches should be listed');
+  eq(multi.collected, S.agMultiDue, 'multi-market agent collected'); eq(multi.verified, S.agMultiDue, 'verified'); eq(multi.unmatched, 0, 'unmatched');
+  same(multi.rejections, 2, 'rejections');
+  // Section 6 approved a ₹240 → ₹230 correction after the ₹360 handover was verified: ₹10 excess cash
+  eq(agentA.collected, 350, 'branch A agent collected (after correction)'); eq(agentA.verified, 360, 'branch A agent verified');
+  eq(agentA.excess, 10, 'excess cash flagged'); same(agentA.openDays[0].status, 'VERIFIED_EXCESS', 'reason');
+  return `${rep.agents.length} agents, unmatched ₹${rep.totals.unmatched}`;
+});
+await t('Unverified cash shows as unmatched with the reason (agent 2 in branch B collects, no handover)', async () => {
+  const c = ok(await custB(51, S.mB2.id), 'customer');
+  ok(await call(S.mgrBTok, 'POST', '/money-transactions', { type: 'SEND', shopOwnerId: c.id, managerId: S.mgrB.id, marketId: S.mB2.id, amount: 500, paymentMode: 'CASH', entryDate: daysAgo(2), totalDays: 5, totalReceivable: 600, dailyInstallment: 120 }), 'loan');
+  const loan = (await loanOf(c, S.mgrBTok))[0];
+  const tokR = (await login(mail('agentr'))).accessToken;
+  ok(await call(tokR, 'POST', '/money-transactions', { type: 'RECEIVE', shopOwnerId: c.id, loanAccountId: loan.id, managerId: S.mgrB.id, marketId: S.mB2.id, amount: 120, paymentMode: 'CASH', entryDate: daysAgo(2), status: 'PENDING' }), 'collect');
+  const rep = ok(await call(S.admin, 'GET', '/cash-handovers/summary', null, { startDate: daysAgo(3), endDate: today }), 'summary');
+  const r = rep.agents.find((a) => a.agentName === 'Agent R');
+  eq(r.unmatched, 120, 'unmatched'); same(r.openDays[0].status, 'NOT_SUBMITTED', 'reason'); same(r.openDays[0].date, daysAgo(2), 'day');
+});
+await t('Manager sees only own agents; agents are refused', async () => {
+  const rep = ok(await call(S.mgr, 'GET', '/cash-handovers/summary', null, { startDate: daysAgo(3), endDate: today }), 'manager A');
+  if (rep.agents.some((a) => a.agentId === S.agB.id)) throw new Error('manager A sees branch B agent');
+  no(await call(S.ag, 'GET', '/cash-handovers/summary'), 'agent', [403]);
+});
+await t('Owner and admin see loans at risk and can re-check overdue', async () => {
+  for (const tok of [S.owner, S.admin]) {
+    const sum = ok(await call(tok, 'GET', '/loan-risk/summary'), 'summary');
+    if (!(sum.classes.find((c) => c.assetClass === 'NPA')?.loans >= 1)) throw new Error('NPA loan missing for head office');
+  }
+  const run = ok(await call(S.owner, 'POST', '/loan-risk/classify'), 'owner re-check');
+  if (!run.loans) throw new Error('classification did not run');
+});
+
+// ======================================================================
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} passed`);
 if (failed.length) { console.log('\nFAILURES'); failed.forEach((f) => console.log(`- [${f.section}] ${f.name}: ${f.error}`)); }

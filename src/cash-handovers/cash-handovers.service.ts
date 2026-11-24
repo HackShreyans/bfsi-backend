@@ -1,7 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../shared/prisma.service';
-import { assertNotFutureDate, startOfBusinessDay } from '../common/business-date';
+import { assertNotFutureDate, startOfBusinessDay, addDaysToKey, businessDateKey, inputDateKey, todayKey } from '../common/business-date';
 
 @Injectable()
 export class CashHandoversService {
@@ -191,8 +191,128 @@ export class CashHandoversService {
     await this.ensureDayNotFinalized(handover.managerId, handover.handoverDate, handover.marketId);
     return this.prisma.agentCashHandover.update({
       where: { id },
-      data: { status: 'REJECTED', verifiedById: user.id, verifiedAt: new Date(), notes: body.notes || handover.notes },
+      data: {
+        status: 'REJECTED',
+        verifiedById: user.id,
+        verifiedAt: new Date(),
+        notes: body.notes || handover.notes,
+        // History survives resubmission, so head office can see repeated mismatches.
+        rejectionCount: { increment: 1 },
+        lastRejectionNote: (body.notes || 'Cash did not match').slice(0, 190),
+      },
       include: this.include,
+    }).then(async (updated) => {
+      await this.prisma.auditLog.create({
+        data: {
+          userId: user.id,
+          action: 'CASH_HANDOVER_REJECTED',
+          resource: 'AgentCashHandover',
+          detail: `Rejected handover ${handover.id} of ${handover.agent?.user?.fullName || 'agent'} (${this.money(Number(handover.submittedAmount || 0))}): ${body.notes || 'cash did not match'}`,
+        },
+      });
+      return updated;
     });
+  }
+
+  /**
+   * Head-office cash control per agent for a date range: cash collected vs cash the
+   * manager verified, unmatched cash, days needing attention and rejection history.
+   */
+  async summary(user: any, query: { startDate?: string; endDate?: string; branchId?: string | number }) {
+    const role = String(user?.role?.name || user?.role || '');
+    let managerId: number | undefined;
+    if (role === 'MANAGER') {
+      const manager = await this.prisma.manager.findFirst({ where: { userId: user.id }, select: { id: true } });
+      if (!manager) throw new NotFoundException('Manager profile not found.');
+      managerId = manager.id;
+    }
+    const endKey = query.endDate ? inputDateKey(query.endDate) : todayKey();
+    const startKey = query.startDate ? inputDateKey(query.startDate) : addDaysToKey(endKey, -29);
+    const start = startOfBusinessDay(startKey);
+    const end = startOfBusinessDay(endKey);
+    end.setHours(23, 59, 59, 999);
+    const branchId = query.branchId ? Number(query.branchId) : undefined;
+    const scope = { ...(managerId ? { managerId } : {}), ...(branchId ? { manager: { branchId } } : {}) };
+
+    const [cash, handovers] = await Promise.all([
+      this.prisma.moneyTransaction.groupBy({
+        by: ['agentId', 'entryDate'],
+        where: { ...scope, type: 'RECEIVE', isGap: false, agentId: { not: null }, status: { in: ['PENDING', 'COMPLETED'] }, entryDate: { gte: start, lte: end } },
+        _sum: { amount: true, latePaymentCharge: true },
+      }),
+      this.prisma.agentCashHandover.findMany({
+        where: { ...scope, handoverDate: { gte: start, lte: end } },
+        select: { agentId: true, handoverDate: true, status: true, submittedAmount: true, verifiedAmount: true, rejectionCount: true, lastRejectionNote: true },
+      }),
+    ]);
+    const agentIds = [...new Set([...cash.map((row) => row.agentId!), ...handovers.map((row) => row.agentId)])];
+    const agents = await this.prisma.agent.findMany({
+      where: { id: { in: agentIds } },
+      select: { id: true, isActive: true, user: { select: { fullName: true } }, manager: { select: { user: { select: { fullName: true } }, branch: { select: { name: true } } } } },
+    });
+    const today = todayKey();
+    const round = (value: number) => Math.round(value * 100) / 100;
+
+    const rows = agents.map((agent) => {
+      const days = new Map<string, { collected: number }>();
+      cash.filter((row) => row.agentId === agent.id).forEach((row) => {
+        const key = businessDateKey(row.entryDate);
+        const current = days.get(key) || { collected: 0 };
+        current.collected += Number(row._sum.amount || 0) + Number(row._sum.latePaymentCharge || 0);
+        days.set(key, current);
+      });
+      const agentHandovers = handovers.filter((row) => row.agentId === agent.id);
+      let collected = 0;
+      let verified = 0;
+      let unmatched = 0;
+      let excess = 0;
+      const openDays: Array<{ date: string; collected: number; status: string; note?: string | null }> = [];
+      for (const [date, day] of days) {
+        const handover = agentHandovers.find((row) => businessDateKey(row.handoverDate) === date);
+        const verifiedCash = handover?.status === 'VERIFIED' ? Number(handover.verifiedAmount || 0) : 0;
+        collected += day.collected;
+        verified += verifiedCash;
+        const gap = round(day.collected - verifiedCash);
+        if (Math.abs(gap) > 0.005) {
+          // gap > 0: cash not yet verified (or short); gap < 0: more cash verified than the
+          // books show (e.g. an entry corrected down after the handover was verified).
+          unmatched += Math.max(0, gap);
+          excess += Math.max(0, -gap);
+          openDays.push({
+            date,
+            collected: round(day.collected),
+            status: !handover ? (date === today ? 'DUE_TODAY' : 'NOT_SUBMITTED') : handover.status === 'VERIFIED' ? (gap > 0 ? 'VERIFIED_SHORT' : 'VERIFIED_EXCESS') : handover.status,
+            note: handover?.lastRejectionNote,
+          });
+        }
+      }
+      return {
+        agentId: agent.id,
+        agentName: agent.user.fullName,
+        active: agent.isActive,
+        managerName: agent.manager?.user.fullName,
+        branchName: agent.manager?.branch?.name,
+        collected: round(collected),
+        verified: round(verified),
+        unmatched: round(unmatched),
+        excess: round(excess),
+        rejections: agentHandovers.reduce((sum, row) => sum + row.rejectionCount, 0),
+        openDays: openDays.sort((a, b) => b.date.localeCompare(a.date)),
+      };
+    }).sort((a, b) => b.unmatched + b.excess - (a.unmatched + a.excess) || b.rejections - a.rejections);
+
+    return {
+      startDate: startKey,
+      endDate: endKey,
+      totals: {
+        collected: round(rows.reduce((sum, row) => sum + row.collected, 0)),
+        verified: round(rows.reduce((sum, row) => sum + row.verified, 0)),
+        unmatched: round(rows.reduce((sum, row) => sum + row.unmatched, 0)),
+        excess: round(rows.reduce((sum, row) => sum + row.excess, 0)),
+        rejections: rows.reduce((sum, row) => sum + row.rejections, 0),
+        agentsWithIssues: rows.filter((row) => row.openDays.some((day) => day.status !== 'DUE_TODAY') || row.rejections > 0).length,
+      },
+      agents: rows,
+    };
   }
 }

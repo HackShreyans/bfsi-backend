@@ -189,6 +189,9 @@ model AgentCashHandover {
   verifiedAmount  Decimal?             @db.Decimal(12, 2)
   difference      Decimal              @default(0) @db.Decimal(12, 2)
   status          CashHandoverStatus    @default(SUBMITTED)
+  /// Times the manager rejected this handover (cash did not match); kept across resubmissions.
+  rejectionCount  Int                   @default(0)
+  lastRejectionNote String?
   notes           String?
   agentUser       User?                @relation("CashHandoverAgentUser", fields: [agentUserId], references: [id])
   agentUserId     Int?

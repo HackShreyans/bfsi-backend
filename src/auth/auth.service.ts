@@ -20,11 +20,12 @@ export class AuthService {
     return user;
   }
 
-  async login(user: any) {
+  async login(user: any, options: { recordSession?: boolean } = {}) {
     const payload = { sub: user.id, email: user.email, role: user.role.name };
     const accessToken = this.jwtService.sign(payload);
     const refreshToken = await this.generateRefreshToken(user.id);
-    try {
+    // A silent token refresh is the same session, so it is not recorded again.
+    if (options.recordSession !== false) try {
       await this.prisma.userSession.create({
         data: {
           userId: user.id,
@@ -82,10 +83,11 @@ export class AuthService {
     try {
       const payload = this.jwtService.verify(refreshToken, { secret: process.env.JWT_REFRESH_SECRET });
       const user = await this.usersService.findById(payload.sub);
-      if (!user || user.refreshToken !== refreshToken) {
+      // Deactivated users can never renew; force-logout clears the stored token.
+      if (!user || !user.isActive || user.refreshToken !== refreshToken) {
         throw new UnauthorizedException('Invalid refresh token');
       }
-      return this.login(user);
+      return this.login(user, { recordSession: false });
     } catch (error) {
       throw new UnauthorizedException('Refresh token invalid or expired');
     }

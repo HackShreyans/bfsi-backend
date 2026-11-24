@@ -11,6 +11,13 @@ import { CashHandoversService } from './cash-handovers.service';
 export class CashHandoversController {
   constructor(private readonly service: CashHandoversService) {}
 
+  /** Head-office cash control: collected vs verified cash per agent. */
+  @Get('summary')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER')
+  summary(@CurrentUser() user: any, @Query() query: { startDate?: string; endDate?: string; branchId?: string }) {
+    return this.service.summary(user, query);
+  }
+
   @Get()
   list(@Query() query: { managerId?: string; agentId?: string; startDate?: string; endDate?: string }, @CurrentUser() user: any) {
     return this.service.list(query, user);

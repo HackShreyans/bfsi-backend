@@ -150,6 +150,8 @@ export class AgentsService {
           ...(dto.phone !== undefined ? { phone: dto.phone || null } : {}),
           ...(password ? { password, refreshToken: null } : {}),
           ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
+          // Deactivation signs the agent out everywhere (refresh can no longer renew).
+          ...(dto.isActive === false ? { refreshToken: null } : {}),
         },
       });
       if (reassign) {
