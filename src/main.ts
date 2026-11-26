@@ -1,5 +1,6 @@
 import { ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import { NestExpressApplication } from '@nestjs/platform-express';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import { AppModule } from './app.module';
@@ -11,7 +12,7 @@ import { StripSecretsInterceptor } from './common/interceptors/strip-secrets.int
 loadEnv();
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule, {
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     cors: {
       origin: process.env.CORS_ORIGIN?.split(',').filter(Boolean) || ['http://localhost:3000', 'http://127.0.0.1:3000', 'http://localhost:3002', 'http://127.0.0.1:3002'],
       credentials: true,
@@ -20,6 +21,8 @@ async function bootstrap() {
     },
   });
   app.setGlobalPrefix('api');
+  // CSV bulk upload of existing loans (up to 500 rows) needs more than the 100 KB default.
+  app.useBodyParser('json', { limit: '2mb' });
   app.use(helmet());
   // Strict limit where it matters: password guessing on login (failed attempts only).
   app.use(
