@@ -1,5 +1,5 @@
 import { ApiPropertyOptional, ApiProperty } from '@nestjs/swagger';
-import { IsDateString, IsEnum, IsInt, IsNumber, IsOptional, IsString, Max, Min } from 'class-validator';
+import { IsArray, IsDateString, IsEnum, IsInt, IsNumber, IsOptional, IsString, Max, Min } from 'class-validator';
 
 export class ImportLoanDto {
   @ApiProperty() @IsInt() @Min(1) marketId: number;
@@ -24,5 +24,7 @@ export class ImportLoanDto {
   @ApiPropertyOptional() @IsOptional() @IsNumber() @Min(0) otherCharges?: number;
   @ApiProperty({ example: 2400, description: 'Total collected before the app (installments only).' }) @IsNumber() @Min(0) collectedAmount: number;
   @ApiProperty({ example: 2 }) @IsInt() @Min(0) gapDays: number;
+  @ApiPropertyOptional({ example: ['2026-10-05', '2026-10-12'], description: 'Exact gap dates. When given, paid days fill the other dates.' })
+  @IsOptional() @IsArray() @IsDateString({}, { each: true }) gapDates?: string[];
   @ApiPropertyOptional() @IsOptional() @IsString() notes?: string;
 }

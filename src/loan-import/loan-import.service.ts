@@ -37,6 +37,7 @@ export class LoanImportService {
       dailyInstallment: this.dailyOf(dto),
       collectedAmount: dto.collectedAmount,
       gapDays: dto.gapDays,
+      gapDates: (dto.gapDates || []).map((date) => inputDateKey(date)),
     });
   }
 
@@ -90,7 +91,7 @@ export class LoanImportService {
   static readonly CSV_COLUMNS = [
     'market', 'manager_email', 'existing_customer_code', 'customer_name', 'shop_name', 'phone', 'address',
     'aadhaar', 'pan', 'ckyc', 'risk', 'start_date', 'loan_amount', 'total_repayable', 'days',
-    'daily_installment', 'processing_fee', 'collected', 'gap_days', 'notes',
+    'daily_installment', 'processing_fee', 'collected', 'gap_days', 'gap_dates', 'notes',
   ];
   private static readonly SYNONYMS: Record<string, string> = {
     market_name: 'market', market_id: 'market', manager: 'manager_email', customer_code: 'existing_customer_code',
@@ -99,7 +100,7 @@ export class LoanImportService {
     risk_category: 'risk', loan_start_date: 'start_date', disbursement_date: 'start_date', principal: 'loan_amount',
     amount_given: 'loan_amount', total_receivable: 'total_repayable', repayable: 'total_repayable', duration: 'days',
     duration_days: 'days', total_days: 'days', daily: 'daily_installment', installment: 'daily_installment',
-    collected_amount: 'collected', total_collected: 'collected', gaps: 'gap_days',
+    collected_amount: 'collected', total_collected: 'collected', gaps: 'gap_days', gap_date: 'gap_dates', gap_dates_list: 'gap_dates',
   };
   private static readonly MAX_ROWS = 500;
 
@@ -107,8 +108,8 @@ export class LoanImportService {
   template() {
     const rows = [
       LoanImportService.CSV_COLUMNS,
-      ['Main Market', '', '', 'Ramesh Kumar', 'Ramesh General Store', '9876543210', 'Shop 12, Main Road', '234567890124', 'ABCPE1234F', '', 'MEDIUM', '2026-10-01', '10000', '12000', '50', '', '0', '2400', '2', ''],
-      ['Main Market', '', 'CUST-001234', '', '', '', '', '', '', '', '', '01/11/2026', '5000', '6000', '30', '200', '0', '1000', '0', 'Existing customer'],
+      ['Main Market', '', '', 'Ramesh Kumar', 'Ramesh General Store', '9876543210', 'Shop 12, Main Road', '234567890124', 'ABCPE1234F', '', 'MEDIUM', '2026-10-01', '10000', '12000', '50', '', '0', '2400', '2', '', ''],
+      ['Main Market', '', 'CUST-001234', '', '', '', '', '', '', '', '', '01/11/2026', '5000', '6000', '30', '200', '0', '1000', '', '03-11-2026; 07-11-2026', 'Existing customer'],
     ];
     return rows.map((row) => row.map((cell) => (/[",\n]/.test(cell) ? `"${cell.replace(/"/g, '""')}"` : cell)).join(',')).join('\n') + '\n';
   }
@@ -187,6 +188,12 @@ export class LoanImportService {
       const dailyInstallment = num('daily_installment', 'Daily installment', false);
       const processingFee = num('processing_fee', 'Processing fee', false);
       const collectedAmount = num('collected', 'Collected');
+      // Exact gap dates: "2026-11-03; 2026-11-07" (separated by ; | or spaces, or commas inside quotes)
+      const gapDateText = get('gap_dates');
+      const gapDateParts = gapDateText ? gapDateText.split(/[;|,\s]+/).filter(Boolean) : [];
+      const gapDates = gapDateParts.map((part) => csvDate(part));
+      const badGapDates = gapDateParts.filter((_, i) => !gapDates[i]);
+      if (badGapDates.length) errors.push(`Gap date${badGapDates.length > 1 ? 's' : ''} ${badGapDates.join(', ')} not valid (use YYYY-MM-DD or DD-MM-YYYY).`);
       const gapDays = num('gap_days', 'Gap days', false) ?? 0;
       const risk = get('risk').toUpperCase();
       if (risk && !['LOW', 'MEDIUM', 'HIGH'].includes(risk)) errors.push('Risk must be LOW, MEDIUM or HIGH.');
@@ -211,6 +218,7 @@ export class LoanImportService {
         processingFee,
         collectedAmount: collectedAmount as number,
         gapDays,
+        gapDates: gapDates.filter(Boolean),
         notes: get('notes') || undefined,
       };
       const summary: Record<string, any> = {

@@ -44,7 +44,7 @@ const login = async (email, password = PW) => ok(await call(null, 'POST', '/auth
 const mail = (r) => `${SUFFIX}.${r}@credmanager.test`;
 const S = {};
 const csvLine = (cells) => cells.map((c) => (/[",\n]/.test(String(c)) ? `"${String(c).replace(/"/g, '""')}"` : String(c))).join(',');
-const HEADER = ['market', 'manager_email', 'existing_customer_code', 'customer_name', 'shop_name', 'phone', 'address', 'aadhaar', 'pan', 'ckyc', 'risk', 'start_date', 'loan_amount', 'total_repayable', 'days', 'daily_installment', 'processing_fee', 'collected', 'gap_days', 'notes'];
+const HEADER = ['market', 'manager_email', 'existing_customer_code', 'customer_name', 'shop_name', 'phone', 'address', 'aadhaar', 'pan', 'ckyc', 'risk', 'start_date', 'loan_amount', 'total_repayable', 'days', 'daily_installment', 'processing_fee', 'collected', 'gap_days', 'gap_dates', 'notes'];
 const row = (o) => HEADER.map((h) => o[h] ?? '');
 
 console.log('\n== Setup (owner → admin → branches → markets → managers)');
