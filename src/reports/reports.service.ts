@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { PrismaService } from '../shared/prisma.service';
+import { INCLUDE_IMPORTED, PrismaService } from '../shared/prisma.service';
 import { todayKey, startOfBusinessDay } from '../common/business-date';
 
 @Injectable()
@@ -92,7 +92,8 @@ export class ReportsService {
       this.prisma.moneyTransaction.aggregate({ where: { type: 'SEND', status: { not: 'CANCELLED' }, ...transactionScope, ...(entryDate ? { entryDate } : {}) }, _sum: { amount: true } }),
       this.prisma.moneyTransaction.aggregate({ where: { type: 'RECEIVE', isGap: false, status: 'COMPLETED', ...transactionScope, ...(entryDate ? { entryDate } : {}) }, _sum: { amount: true, latePaymentCharge: true } }),
       this.prisma.dailyExpense.aggregate({ where: { ...expenseScope, ...(entryDate ? { expenseDate: entryDate } : {}) }, _sum: { amount: true } }),
-      this.prisma.moneyTransaction.aggregate({ where: { type: 'RECEIVE', isGap: false, ...transactionScope }, _sum: { amount: true } }),
+      // Lifetime repayment (pending / profit) includes collections made before the app.
+      this.prisma.moneyTransaction.aggregate({ where: { type: 'RECEIVE', isGap: false, status: 'COMPLETED', ...transactionScope, ...INCLUDE_IMPORTED }, _sum: { amount: true } }),
       this.prisma.loanAccount.aggregate({ where: loanScope, _sum: { totalReceivable: true } }),
       this.prisma.loanAccount.aggregate({ where: loanScope, _sum: { principalAmount: true } }),
       this.prisma.manager.aggregate({ where: scope.branchId ? { branchId: scope.branchId } : {}, _sum: { openingCash: true } }),
@@ -130,6 +131,64 @@ export class ReportsService {
       marketId: filters?.marketId,
       startDate: filters?.startDate,
       endDate: filters?.endDate,
+    };
+  }
+
+  /**
+   * Money in the market: running loans per branch and market, including loans that were
+   * already running before the app (opening balance) and what was collected before the app.
+   * Lifetime loan figures only; daily cash books are separate and start on the go-live day.
+   */
+  async portfolio(filters: { branchId?: string }, user: any) {
+    const role = String(user?.role?.name || user?.role || '');
+    const manager = role === 'MANAGER' ? await this.prisma.manager.findFirst({ where: { userId: user.id }, select: { id: true } }) : null;
+    const loans = await this.prisma.loanAccount.findMany({
+      where: {
+        status: 'ACTIVE',
+        shopOwner: {
+          ...(manager ? { managerId: manager.id } : {}),
+          ...(filters.branchId ? { market: { branchId: Number(filters.branchId) } } : {}),
+        },
+      },
+      select: {
+        id: true, principalAmount: true, totalReceivable: true, importedAt: true, overdueAmount: true, assetClass: true,
+        shopOwner: { select: { market: { select: { id: true, name: true, branch: { select: { id: true, name: true } } } } } },
+      },
+    });
+    const sums = loans.length
+      ? await this.prisma.moneyTransaction.groupBy({
+          by: ['loanAccountId', 'isImported'],
+          where: { type: 'RECEIVE', isGap: false, status: 'COMPLETED', loanAccountId: { in: loans.map((loan) => loan.id) }, ...INCLUDE_IMPORTED },
+          _sum: { amount: true },
+        })
+      : [];
+    const round = (value: number) => Math.round(value * 100) / 100;
+    const blank = () => ({ runningLoans: 0, beforeAppLoans: 0, given: 0, repayable: 0, collected: 0, collectedBeforeApp: 0, outstanding: 0, outstandingBeforeAppLoans: 0, overdue: 0, npaLoans: 0 });
+    const markets = new Map<number, ReturnType<typeof blank> & { marketId: number; marketName: string; branchId: number; branchName: string }>();
+    const totals = blank();
+    for (const loan of loans) {
+      const market = loan.shopOwner.market;
+      const row = markets.get(market.id) ?? { ...blank(), marketId: market.id, marketName: market.name, branchId: market.branch.id, branchName: market.branch.name };
+      const collected = sums.filter((item) => item.loanAccountId === loan.id).reduce((sum, item) => sum + Number(item._sum.amount || 0), 0);
+      const before = sums.filter((item) => item.loanAccountId === loan.id && item.isImported).reduce((sum, item) => sum + Number(item._sum.amount || 0), 0);
+      const outstanding = Math.max(0, Number(loan.totalReceivable || 0) - collected);
+      for (const target of [row, totals]) {
+        target.runningLoans += 1;
+        target.given += Number(loan.principalAmount || 0);
+        target.repayable += Number(loan.totalReceivable || 0);
+        target.collected += collected;
+        target.collectedBeforeApp += before;
+        target.outstanding += outstanding;
+        target.overdue += Number(loan.overdueAmount || 0);
+        if (loan.importedAt) { target.beforeAppLoans += 1; target.outstandingBeforeAppLoans += outstanding; }
+        if (loan.assetClass === 'NPA') target.npaLoans += 1;
+      }
+      markets.set(market.id, row);
+    }
+    const tidy = <T extends Record<string, any>>(row: T) => Object.fromEntries(Object.entries(row).map(([k, v]) => [k, typeof v === 'number' && !['runningLoans', 'beforeAppLoans', 'npaLoans', 'marketId', 'branchId'].includes(k) ? round(v) : v])) as T;
+    return {
+      totals: tidy(totals),
+      markets: [...markets.values()].map(tidy).sort((a, b) => a.branchName.localeCompare(b.branchName) || a.marketName.localeCompare(b.marketName)),
     };
   }
 
@@ -221,7 +280,8 @@ export class ReportsService {
                 loanAccounts: { include: { transactions: { include: { agent: { include: { user: true } } } } } },
               },
             },
-            moneyTransactions: entryDate ? { where: { entryDate } } : true,
+            // Cash figures exclude opening-balance (before the app) entries.
+            moneyTransactions: { where: { isImported: false, ...(entryDate ? { entryDate } : {}) } },
             expenses: entryDate ? { where: { expenseDate: entryDate }, include: { manager: { include: { user: true } } } } : { include: { manager: { include: { user: true } } } },
           },
         },
@@ -240,13 +300,16 @@ export class ReportsService {
         const customers = market.shopOwners.map((owner) => {
           const loan = owner.loanAccounts[0];
           const allTransactions = loan?.transactions || [];
-          const transactions = entryDate ? allTransactions.filter((entry) => {
+          // Period figures (collected/given today or in a range) = real cash only; lifetime includes before-app history.
+          const cashTransactions = allTransactions.filter((entry) => !entry.isImported);
+          const transactions = entryDate ? cashTransactions.filter((entry) => {
             const date = entry.entryDate.getTime();
             const start = filters?.startDate ? new Date(filters.startDate).getTime() : Number.NEGATIVE_INFINITY;
             const end = filters?.endDate ? new Date(filters.endDate).getTime() : Number.POSITIVE_INFINITY;
             return date >= start && date <= end;
-          }) : allTransactions;
-          const lifetimeCollected = allTransactions.filter((entry) => entry.type === 'RECEIVE' && !entry.isGap && entry.status === 'COMPLETED').reduce((sum, entry) => sum + Number(entry.amount) + Number(entry.latePaymentCharge || 0), 0);
+          }) : cashTransactions;
+          // Installments only: late charges are extra and do not reduce the loan balance.
+          const lifetimeCollected = allTransactions.filter((entry) => entry.type === 'RECEIVE' && !entry.isGap && entry.status === 'COMPLETED').reduce((sum, entry) => sum + Number(entry.amount), 0);
           const disbursed = transactions.filter((entry) => entry.type === 'SEND' && entry.status !== 'CANCELLED').reduce((sum, entry) => sum + Number(entry.amount), 0);
           const collected = transactions.filter((entry) => entry.type === 'RECEIVE' && !entry.isGap && entry.status === 'COMPLETED').reduce((sum, entry) => sum + Number(entry.amount) + Number(entry.latePaymentCharge || 0), 0);
           const gapDays = transactions.filter((entry) => entry.type === 'RECEIVE' && entry.isGap).length;
@@ -258,7 +321,9 @@ export class ReportsService {
           const lastGap = transactions
             .filter((entry) => entry.type === 'RECEIVE' && entry.isGap)
             .sort((a, b) => b.entryDate.getTime() - a.entryDate.getTime())[0];
-          const nextCollectionDay = Math.min(paidDays + gapDays + 1, loan?.totalDays || 0);
+          // Loan progress counts every recorded day, including before the app.
+          const recordedDays = allTransactions.filter((entry) => entry.type === 'RECEIVE' && entry.status !== 'CANCELLED').length;
+          const nextCollectionDay = Math.min(recordedDays + 1, loan?.totalDays || 0);
           const recentTransactions = transactions
             .slice()
             .sort((a, b) => b.entryDate.getTime() - a.entryDate.getTime())
@@ -290,7 +355,7 @@ export class ReportsService {
             totalDays: loan?.totalDays || 0,
             paidDays,
             gapDays,
-            remainingDays: Math.max((loan?.totalDays || 0) - paidDays - gapDays, 0),
+            remainingDays: Math.max((loan?.totalDays || 0) - recordedDays, 0),
             nextCollectionDay,
             distributedAmount: disbursed,
             totalReceivable: receivable,

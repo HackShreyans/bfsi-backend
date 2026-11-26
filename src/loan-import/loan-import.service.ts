@@ -82,7 +82,6 @@ export class LoanImportService {
       existing = owner;
     } else {
       if (!dto.fullName?.trim()) throw new BadRequestException('Customer name is required.');
-      if (!dto.aadhaarNo && !dto.panNo && !dto.ckycNumber) throw new BadRequestException('Add at least one KYC identifier (Aadhaar, PAN or CKYC).');
       await assertKycUniqueInAdminScope(this.prisma, dto, market.id);
     }
     return { dto, plan, managerId, market, existing };
@@ -285,8 +284,10 @@ export class LoanImportService {
           aadhaarNo: dto.aadhaarNo || null,
           panNo: dto.panNo || null,
           ckycNumber: dto.ckycNumber || null,
-          kycStatus: 'VERIFIED',
-          kycVerifiedAt: now,
+          // Old customers may not have KYC at hand: they are added as 'review required'
+          // (no new loan until KYC is verified), the running loan continues normally.
+          kycStatus: dto.aadhaarNo || dto.panNo || dto.ckycNumber ? 'VERIFIED' : 'REVIEW_REQUIRED',
+          kycVerifiedAt: dto.aadhaarNo || dto.panNo || dto.ckycNumber ? now : null,
           consentAt: now,
           riskCategory: dto.riskCategory || 'MEDIUM',
           marketId: market.id,

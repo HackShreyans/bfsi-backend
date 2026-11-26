@@ -4,6 +4,7 @@ import { ManagersService } from './managers.service';
 import { CreateManagerDto } from './dto/create-manager.dto';
 import { UpdateManagerDto } from './dto/update-manager.dto';
 import { Roles } from '../common/decorators/roles.decorator';
+import { CurrentUser } from '../common/decorators/current-user.decorator';
 
 @ApiTags('managers')
 @ApiBearerAuth('access-token')
@@ -30,8 +31,8 @@ export class ManagersController {
 
   @Patch(':id')
   @Roles('ADMIN')
-  update(@Param('id') id: string, @Body() body: UpdateManagerDto) {
-    return this.managersService.update(Number(id), body);
+  update(@Param('id') id: string, @Body() body: UpdateManagerDto, @CurrentUser() user: any) {
+    return this.managersService.update(Number(id), body, user?.id);
   }
 
   @Delete(':id')

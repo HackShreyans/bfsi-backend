@@ -1,9 +1,10 @@
-import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import * as bcrypt from 'bcrypt';
 import { RoleName } from '@prisma/client';
 import { PrismaService } from '../shared/prisma.service';
 import { CreateManagerDto } from './dto/create-manager.dto';
 import { UpdateManagerDto } from './dto/update-manager.dto';
+import { businessDateKey } from '../common/business-date';
 
 @Injectable()
 export class ManagersService {
@@ -92,14 +93,36 @@ export class ManagersService {
     });
   }
 
-  async update(id: number, dto: UpdateManagerDto) {
-    return this.prisma.manager.update({
+  async update(id: number, dto: UpdateManagerDto, actorId?: number) {
+    const current = await this.prisma.manager.findUnique({ where: { id }, include: { user: true } });
+    if (!current) throw new NotFoundException('Manager not found');
+    if (dto.openingCash !== undefined) {
+      // Opening cash is the cash in hand when the manager starts using the app. Every day
+      // close stores figures built on it, so it cannot change after the first close.
+      const firstClose = await this.prisma.dayClose.findFirst({ where: { managerId: id }, orderBy: { closeDate: 'asc' }, select: { closeDate: true } });
+      if (firstClose) {
+        throw new BadRequestException(`Opening cash is locked: the first day close (${businessDateKey(firstClose.closeDate)}) already uses it. Record a bank / cash movement instead.`);
+      }
+    }
+    const updated = await this.prisma.manager.update({
       where: { id },
       data: {
         ...(dto.branchId ? { branch: { connect: { id: dto.branchId } } } : {}),
+        ...(dto.openingCash !== undefined ? { openingCash: Number(dto.openingCash).toFixed(2) } : {}),
       },
       include: { user: { include: { role: true } }, branch: true },
     });
+    if (dto.openingCash !== undefined) {
+      await this.prisma.auditLog.create({
+        data: {
+          userId: actorId,
+          action: 'MANAGER_OPENING_CASH_SET',
+          resource: 'Manager',
+          detail: `Opening cash of ${current.user.fullName} set from ${Number(current.openingCash || 0).toFixed(2)} to ${Number(dto.openingCash).toFixed(2)}${dto.openingCashNote ? ` (${dto.openingCashNote})` : ''}`,
+        },
+      });
+    }
+    return updated;
   }
 
   async remove(id: number) {

@@ -43,6 +43,12 @@ export class ReportsController {
     return this.reportsService.dailyAuditSummaryForUser({ branchId, managerId, date }, user);
   }
 
+  /** Money in the market (running loans incl. those added from before the app). */
+  @Get('portfolio')
+  portfolio(@CurrentUser() user: any, @Query('branchId') branchId?: string) {
+    return this.reportsService.portfolio({ branchId }, user);
+  }
+
   @Get('daily-cash-flow')
   dailyCashFlow(
     @CurrentUser() user: any,
