@@ -758,6 +758,93 @@ await t('Owner and admin see loans at risk and can re-check overdue', async () =
 });
 
 // ======================================================================
+head('13. EXISTING LOANS (OPENING BALANCE) AND KYC PER ADMIN');
+await t('Owner creates a second admin; admin 2 sets up branch C, market C1, manager C and agent C', async () => {
+  ok(await call(S.owner, 'POST', '/users', { email: mail('admin2'), password: PW, fullName: `${SUFFIX} Admin Two`, roleId: S.roles.ADMIN }), 'admin2');
+  const a2 = await login(mail('admin2')); S.admin2 = a2.accessToken;
+  S.branchC = ok(await call(S.admin2, 'POST', '/branches', { name: `${SUFFIX} Branch C`, code: `${SUFFIX}-C`.toUpperCase(), adminId: a2.user.id }), 'branch C');
+  S.mC1 = ok(await call(S.admin2, 'POST', '/markets', { name: `${SUFFIX} Market C1`, branchId: S.branchC.id }), 'market C1');
+  S.mgrC = ok(await call(S.admin2, 'POST', '/managers', { fullName: `${SUFFIX} Manager C`, email: mail('managerc'), password: PW, branchId: S.branchC.id, openingCash: 20000 }), 'manager C');
+  S.mgrCTok = (await login(mail('managerc'))).accessToken;
+  S.agC = ok(await call(S.mgrCTok, 'POST', '/agents', { fullName: `${SUFFIX} Agent C`, email: mail('agentc'), password: PW, managerId: S.mgrC.id, marketIds: [S.mC1.id] }), 'agent C');
+  S.agCTok = (await login(mail('agentc'))).accessToken;
+});
+await t('Same Aadhaar is allowed under a different admin, refused twice under the same admin', async () => {
+  // S.kycA belongs to a branch-B customer (admin 1)
+  const r1 = await call(S.mgrCTok, 'POST', '/shop-owners', { customerCode: `${SUFFIX}-CK1`.toUpperCase(), fullName: 'Same Person', shopName: 'Shop C', aadhaarNo: S.kycA, kycStatus: 'VERIFIED', kycVerifiedAt: new Date().toISOString(), marketId: S.mC1.id });
+  ok(r1, 'allowed under admin 2');
+  no(await call(S.mgrCTok, 'POST', '/shop-owners', { customerCode: `${SUFFIX}-CK2`.toUpperCase(), fullName: 'Copy', shopName: 'Copy', aadhaarNo: S.kycA, marketId: S.mC1.id }), 'second under admin 2', [409]);
+  no(await call(S.mgr, 'POST', '/shop-owners', { customerCode: `${SUFFIX}-AK1`.toUpperCase(), fullName: 'Copy', shopName: 'Copy', aadhaarNo: S.kycA, marketId: S.mA1.id }), 'branch A, same admin as B', [409]);
+});
+const importBody = (extra = {}) => ({ marketId: S.mC1.id, fullName: `${SUFFIX} Old Borrower`, shopName: `${SUFFIX} Old Shop`, aadhaarNo: newAadhaar(), startDate: daysAgo(15), principal: 10000, totalReceivable: 12000, totalDays: 50, collectedAmount: 2500, gapDays: 2, ...extra });
+await t('Preview splits ₹2,500 at ₹240/day: 10 full days + 1 day of ₹100, 2 gaps spread out, 2 days not recorded', async () => {
+  const p = ok(await call(S.mgrCTok, 'POST', '/loan-import/preview', importBody()), 'preview');
+  same(p.errors.length, 0, 'errors'); eq(p.dailyInstallment, 240, 'daily');
+  same(p.fullInstallments, 10, 'full days'); eq(p.partialAmount, 100, 'partial');
+  same(p.paidEntries.length, 11, 'paid entries'); same(p.gapEntries.length, 2, 'gap entries');
+  eq(p.paidEntries.reduce((sum, e) => sum + e.amount, 0), 2500, 'paid total');
+  same(p.notRecordedDays, 2, 'not recorded'); eq(p.remainingBalance, 9500, 'remaining');
+  same(p.paidEntries[0].date, daysAgo(15), 'first day = start date');
+  if (p.gapEntries[0].day === 1 && p.gapEntries[1].day === 2) throw new Error('gaps should be spread, not bunched at the start');
+  return `gaps on days ${p.gapEntries.map((g) => g.day).join(', ')}`;
+});
+await t('Import is refused when invalid (too many days, already paid, starts today, other branch, admin without manager)', async () => {
+  no(await call(S.mgrCTok, 'POST', '/loan-import', importBody({ gapDays: 10 })), 'more days than passed', [400]);
+  no(await call(S.mgrCTok, 'POST', '/loan-import', importBody({ collectedAmount: 12000 })), 'fully paid', [400]);
+  no(await call(S.mgrCTok, 'POST', '/loan-import', importBody({ startDate: today })), 'starts today', [400]);
+  no(await call(S.mgrCTok, 'POST', '/loan-import', importBody({ marketId: S.mB1.id })), 'other branch', [403]);
+  no(await call(S.admin2, 'POST', '/loan-import', importBody()), 'admin without manager', [400]);
+  no(await call(S.admin2, 'POST', '/loan-import', importBody({ managerId: S.mgrB.id })), 'manager from another branch', [400]);
+  no(await call(S.agCTok, 'POST', '/loan-import', importBody()), 'agent', [403]);
+});
+await t('Import does not touch the cash book (cash flow, reconciliation, ledger, agent cash all unchanged)', async () => {
+  const before = {
+    cf: ok(await call(S.mgrCTok, 'GET', '/reports/daily-cash-flow', null, { date: today }), 'cf'),
+    rc: ok(await call(S.mgrCTok, 'GET', '/accounting-ledger/reconciliation', null, { date: today }), 'rc'),
+    ledger: ok(await call(S.mgrCTok, 'GET', '/money-transactions'), 'ledger').length,
+  };
+  const r = ok(await call(S.mgrCTok, 'POST', '/loan-import', importBody()), 'import');
+  S.imp = r;
+  same(r.paidDays, 11, 'paid days'); same(r.gapDays, 2, 'gap days');
+  const cf = ok(await call(S.mgrCTok, 'GET', '/reports/daily-cash-flow', null, { date: today }), 'cf after');
+  const rc = ok(await call(S.mgrCTok, 'GET', '/accounting-ledger/reconciliation', null, { date: today }), 'rc after');
+  eq(cf.openingCash, before.cf.openingCash, 'opening cash'); eq(cf.closingCash, before.cf.closingCash, 'closing cash');
+  eq(rc.expectedClosingCash, before.rc.expectedClosingCash, 'reconciliation');
+  same(ok(await call(S.mgrCTok, 'GET', '/money-transactions'), 'ledger').length, before.ledger, 'ledger list count');
+  eq(cf.openingCash, 20000, 'opening cash = manager opening (old loan not deducted)');
+  no(await call(S.mgrCTok, 'POST', '/day-close/submit-daily', { managerId: S.mgrC.id, branchId: S.branchC.id, closeDate: daysAgo(15) }), 'closing an imported-only day', [400]);
+});
+await t('Imported loan behaves like any loan: stats, score, history, balance', async () => {
+  const d = ok(await call(S.mgrCTok, 'GET', `/shop-owners/${S.imp.customer.id}`), 'detail');
+  const loan = d.loanAccounts[0];
+  same(loan.stats.paidDays, 11, 'paid days'); same(loan.stats.gapDays, 2, 'gap days');
+  eq(loan.stats.collectedAmount, 2500, 'collected'); eq(loan.stats.remainingBalance, 9500, 'remaining');
+  eq(loan.stats.gapPercent, 15.4, 'gap %'); same(loan.stats.band, 'POOR', 'band');
+  if (!loan.importedAt) throw new Error('importedAt missing');
+  same(loan.transactions.length, 14, 'history entries (1 disbursement + 13 days)');
+  if (!loan.transactions.every((x) => x.isImported && x.transactionNo.startsWith('OB-'))) throw new Error('history not marked as opening balance');
+  const ag = ok(await call(S.agCTok, 'GET', `/shop-owners/${S.imp.customer.id}`), 'agent view');
+  same(JSON.stringify(ag.loanAccounts[0].stats), JSON.stringify(loan.stats), 'agent sees the same stats');
+});
+await t('From today it is a normal running loan: over-collection refused, payoff of exactly ₹9,500 closes it', async () => {
+  const loan = (await loanOf({ id: S.imp.customer.id }, S.mgrCTok))[0];
+  const body = (amount, extra = {}) => ({ type: 'RECEIVE', shopOwnerId: S.imp.customer.id, loanAccountId: loan.id, managerId: S.mgrC.id, marketId: S.mC1.id, amount, paymentMode: 'CASH', entryDate: today, status: 'PENDING', ...extra });
+  no(await call(S.agCTok, 'POST', '/money-transactions', body(9600)), 'more than outstanding', [400]);
+  const e = ok(await call(S.agCTok, 'POST', '/money-transactions', body(9500, { isPayoff: true })), 'payoff');
+  ok(await call(S.mgrCTok, 'PATCH', `/money-transactions/${e.id}`, { status: 'COMPLETED' }), 'verify');
+  same((await loanOf({ id: S.imp.customer.id }, S.mgrCTok))[0].status, 'CLOSED', 'closed after payoff');
+  // Today's real cash shows up (only the ₹9,500, not the imported history)
+  const cf = ok(await call(S.mgrCTok, 'GET', '/reports/daily-cash-flow', null, { date: today }), 'cf');
+  eq(cf.receivedAmount, 9500, 'today\'s cash received');
+});
+await t('Imported loans flow into overdue / NPA (120-day-old loan, one payment → NPA)', async () => {
+  const r = ok(await call(S.admin2, 'POST', '/loan-import', importBody({ managerId: S.mgrC.id, aadhaarNo: newAadhaar(), startDate: daysAgo(120), totalDays: 10, principal: 1000, totalReceivable: 1200, collectedAmount: 120, gapDays: 0 })), 'admin import');
+  ok(await call(S.admin2, 'POST', '/loan-risk/classify'), 'classify');
+  const loan = ok(await call(S.mgrCTok, 'GET', `/shop-owners/${r.customer.id}`), 'detail').loanAccounts[0];
+  same(loan.assetClass, 'NPA', 'class'); same(loan.dpd, 119, 'DPD');
+});
+
+// ======================================================================
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} passed`);
 if (failed.length) { console.log('\nFAILURES'); failed.forEach((f) => console.log(`- [${f.section}] ${f.name}: ${f.error}`)); }

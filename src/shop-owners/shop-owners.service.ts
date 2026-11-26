@@ -6,6 +6,7 @@ import { UpdateShopOwnerDto } from './dto/update-shop-owner.dto';
 import { agentMarketIds } from '../common/agent-markets';
 import { loadCustomerScores, loadLoanStats } from '../common/loan-stats';
 import { normalizeKyc } from '../common/kyc';
+import { assertKycUniqueInAdminScope } from '../common/kyc-scope';
 
 @Injectable()
 export class ShopOwnersService {
@@ -20,21 +21,6 @@ export class ShopOwnersService {
     };
   }
 
-  /** One customer per Aadhaar / PAN: refuse duplicates with a clear message. */
-  private async ensureUniqueKyc(dto: { aadhaarNo?: string | null; panNo?: string | null }, exceptId?: number) {
-    for (const [field, label] of [['aadhaarNo', 'Aadhaar'], ['panNo', 'PAN']] as const) {
-      const value = dto[field];
-      if (!value) continue;
-      const existing = await this.prisma.shopOwner.findFirst({
-        where: { [field]: value, ...(exceptId ? { id: { not: exceptId } } : {}) },
-        select: { customerCode: true, fullName: true, market: { select: { name: true } } },
-      });
-      if (existing) {
-        throw new ConflictException(`This ${label} is already registered to customer ${existing.customerCode} (${existing.fullName}, ${existing.market?.name || 'market'}). One person can have only one customer record.`);
-      }
-    }
-  }
-
   /** Database unique index is the final guard against two simultaneous registrations. */
   private duplicateKycError(error: unknown): never {
     if ((error as any)?.code === 'P2002') {
@@ -47,7 +33,7 @@ export class ShopOwnersService {
 
   async create(input: CreateShopOwnerDto) {
     const dto = normalizeKyc(input);
-    await this.ensureUniqueKyc(dto);
+    await assertKycUniqueInAdminScope(this.prisma, dto, Number(dto.marketId));
     return this.prisma.shopOwner
       .create({ data: this.customerData(dto) as any, include: { market: true, manager: { include: { user: true } } } })
       .catch((error) => this.duplicateKycError(error));
@@ -151,7 +137,9 @@ export class ShopOwnersService {
 
   async update(id: number, input: UpdateShopOwnerDto) {
     const dto = normalizeKyc(input as any) as UpdateShopOwnerDto;
-    await this.ensureUniqueKyc(dto as any, id);
+    const current = await this.prisma.shopOwner.findUnique({ where: { id }, select: { marketId: true } });
+    if (!current) throw new NotFoundException('Customer not found.');
+    await assertKycUniqueInAdminScope(this.prisma, dto as any, Number((dto as any).marketId ?? current.marketId), id);
     return this.prisma.shopOwner.update({
       where: { id },
       data: this.customerData(dto) as any,

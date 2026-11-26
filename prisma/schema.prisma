@@ -150,8 +150,9 @@ model ShopOwner {
   shopName          String
   phone             String?
   address           String?
-  aadhaarNo         String?            @unique
-  panNo             String?            @unique
+  /// Unique per admin (checked in code), so different admins may share a customer.
+  aadhaarNo         String?
+  panNo             String?
   referenceName     String?
   referencePhone    String?
   guarantorName     String?
@@ -173,6 +174,9 @@ model ShopOwner {
   moneyTransactions MoneyTransaction[]
   createdAt         DateTime           @default(now())
   updatedAt         DateTime           @updatedAt
+
+  @@index([aadhaarNo])
+  @@index([panNo])
 }
 
 model AgentCashHandover {
@@ -243,6 +247,8 @@ model LoanAccount {
   assetClass       AssetClass         @default(STANDARD)
   npaSince         DateTime?
   classifiedAt     DateTime?
+  /// Set when the loan was added as an already-running loan (opening balance import).
+  importedAt       DateTime?
   notes            String?
   transactions     MoneyTransaction[]
   createdAt        DateTime           @default(now())
@@ -264,6 +270,9 @@ enum CustomerRiskCategory {
 
 model MoneyTransaction {
   id                Int                @id @default(autoincrement())
+  /// Opening-balance history of a loan that existed before the app. Counts for the
+  /// loan's repayment, never for cash books, day closes, handovers or vouchers.
+  isImported        Boolean            @default(false)
   transactionNo     String             @unique
   type              MoneyFlowType
   shopOwner         ShopOwner          @relation(fields: [shopOwnerId], references: [id])
@@ -291,6 +300,8 @@ model MoneyTransaction {
 
   @@index([type, entryDate])
   @@index([shopOwnerId, entryDate])
+
+  @@index([isImported])
 }
 
 model DayClose {

@@ -1,6 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma, MoneyFlowType } from '@prisma/client';
-import { PrismaService } from '../shared/prisma.service';
+import { INCLUDE_IMPORTED, PrismaService } from '../shared/prisma.service';
 import { CreateMoneyTransactionDto } from './dto/create-money-transaction.dto';
 import { FilterMoneyTransactionsDto } from './dto/filter-money-transactions.dto';
 import { UpdateMoneyTransactionDto } from './dto/update-money-transaction.dto';
@@ -53,6 +53,7 @@ export class MoneyTransactionsService {
         type: 'RECEIVE',
         shopOwnerId: dto.shopOwnerId,
         status: { not: 'CANCELLED' },
+        ...INCLUDE_IMPORTED,
         entryDate: { gte: start, lte: end },
       },
     });
@@ -94,6 +95,8 @@ export class MoneyTransactionsService {
         type: 'RECEIVE',
         isGap: false,
         status: { in: ['PENDING', 'COMPLETED'] },
+        // Opening-balance collections reduce the outstanding balance too.
+        ...INCLUDE_IMPORTED,
         ...(params.excludeId ? { id: { not: params.excludeId } } : {}),
       },
       _sum: { amount: true },
@@ -137,7 +140,7 @@ export class MoneyTransactionsService {
     if (!loan || loan.status !== 'ACTIVE') return;
 
     const collected = await tx.moneyTransaction.aggregate({
-      where: { loanAccountId, type: 'RECEIVE', isGap: false, status: 'COMPLETED' },
+      where: { ...INCLUDE_IMPORTED, loanAccountId, type: 'RECEIVE', isGap: false, status: 'COMPLETED' },
       _sum: { amount: true, latePaymentCharge: true },
     });
     // Late charges are extra income; only installment amounts repay the loan.

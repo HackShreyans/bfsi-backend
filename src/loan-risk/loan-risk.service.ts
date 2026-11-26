@@ -1,5 +1,5 @@
 import { Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import { PrismaService } from '../shared/prisma.service';
+import { INCLUDE_IMPORTED, PrismaService } from '../shared/prisma.service';
 import { businessDateKey, todayKey } from '../common/business-date';
 import { AssetClassName, delinquency } from '../common/loan-risk';
 
@@ -56,7 +56,7 @@ export class LoanRiskService implements OnModuleInit, OnModuleDestroy {
       const sums = loans.length
         ? await this.prisma.moneyTransaction.groupBy({
             by: ['loanAccountId'],
-            where: { type: 'RECEIVE', status: 'COMPLETED', isGap: false, loanAccountId: { in: loans.map((loan) => loan.id) } },
+            where: { type: 'RECEIVE', status: 'COMPLETED', isGap: false, loanAccountId: { in: loans.map((loan) => loan.id) }, ...INCLUDE_IMPORTED },
             _sum: { amount: true, latePaymentCharge: true },
           })
         : [];

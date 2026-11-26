@@ -25,9 +25,11 @@ import { getEnvFilePath } from './config/env';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 import { RolesGuard } from './common/guards/roles.guard';
 import { LoanRiskModule } from './loan-risk/loan-risk.module';
+import { LoanImportModule } from './loan-import/loan-import.module';
 
 @Module({
   imports: [
+    LoanImportModule,
     LoanRiskModule,
     ConfigModule.forRoot({
       isGlobal: true,

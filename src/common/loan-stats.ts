@@ -1,4 +1,4 @@
-import { PrismaService } from '../shared/prisma.service';
+import { INCLUDE_IMPORTED, PrismaService } from '../shared/prisma.service';
 import { businessDateKey, todayKey } from './business-date';
 import { AssetClassName, delinquency, loanPricing } from './loan-risk';
 
@@ -70,7 +70,8 @@ export async function loadLoanStats(prisma: PrismaService, loans: LoanLike[]) {
   if (!loans.length) return stats;
   const groups = await prisma.moneyTransaction.groupBy({
     by: ['loanAccountId', 'isGap', 'status'],
-    where: { type: 'RECEIVE', loanAccountId: { in: loans.map((loan) => loan.id) } },
+    // Opening-balance entries count for repayment.
+    where: { type: 'RECEIVE', loanAccountId: { in: loans.map((loan) => loan.id) }, ...INCLUDE_IMPORTED },
     _count: { _all: true },
     _sum: { amount: true, latePaymentCharge: true },
   });
@@ -119,7 +120,7 @@ export async function loadCustomerScores(prisma: PrismaService, shopOwnerIds: nu
   if (!shopOwnerIds.length) return scores;
   const groups = await prisma.moneyTransaction.groupBy({
     by: ['shopOwnerId', 'isGap'],
-    where: { type: 'RECEIVE', status: 'COMPLETED', shopOwnerId: { in: shopOwnerIds } },
+    where: { type: 'RECEIVE', status: 'COMPLETED', shopOwnerId: { in: shopOwnerIds }, ...INCLUDE_IMPORTED },
     _count: { _all: true },
   });
   for (const id of shopOwnerIds) {
