@@ -277,7 +277,9 @@ export class ReportsService {
             shopOwners: {
               include: {
                 manager: { include: { user: true } },
-                loanAccounts: { include: { transactions: { include: { agent: { include: { user: true } } } } } },
+                // Only loanAccounts[0] is read below; loading every loan pulled every
+                // transaction of every renewed loan. id asc = the same loan as before.
+                loanAccounts: { orderBy: { id: 'asc' }, take: 1, include: { transactions: { include: { agent: { include: { user: true } } } } } },
               },
             },
             // Cash figures exclude opening-balance (before the app) entries.
@@ -518,8 +520,8 @@ export class ReportsService {
     };
   }
 
-  managerDashboard(managerId: number) {
-    return this.prisma.manager.findUnique({
+  async managerDashboard(managerId: number) {
+    const manager = await this.prisma.manager.findUnique({
       where: { id: managerId },
       include: {
         user: true,
@@ -528,7 +530,6 @@ export class ReportsService {
           include: {
             market: true,
             loanAccounts: true,
-            moneyTransactions: { orderBy: { entryDate: 'desc' }, take: 5 },
           },
         },
         moneyTransactions: {
@@ -539,5 +540,45 @@ export class ReportsService {
         dayCloses: { orderBy: { closeDate: 'desc' }, take: 5 },
       },
     });
+    if (!manager) return manager;
+    // The app only needs each customer's latest entry date (overdue buckets). A nested
+    // `take: 5` include is applied in memory by Prisma, i.e. it loaded every transaction
+    // of every customer. Same rows as before: nested includes are not filtered, so
+    // opening-balance entries count too.
+    const latest = await this.prisma.moneyTransaction.groupBy({
+      by: ['shopOwnerId'],
+      where: { shopOwnerId: { in: manager.shopOwners.map((owner) => owner.id) }, ...INCLUDE_IMPORTED },
+      _max: { entryDate: true },
+    });
+    const lastDate = new Map(latest.map((row) => [row.shopOwnerId, row._max.entryDate]));
+    return {
+      ...manager,
+      // Same field and shape as before, so installed app versions keep working.
+      shopOwners: manager.shopOwners.map((owner) => {
+        const entryDate = lastDate.get(owner.id);
+        return { ...owner, moneyTransactions: entryDate ? [{ entryDate }] : [] };
+      }),
+    };
+  }
+
+  /** Lifetime money totals per market for one manager (sums and counts, no rows). */
+  async marketTotalsForUser(managerId: number | undefined, user: any) {
+    const manager = await this.managerScope(user);
+    const id = manager?.id ?? managerId;
+    const groups = await this.prisma.moneyTransaction.groupBy({
+      by: ['marketId', 'type', 'isGap', 'status'],
+      where: id ? { managerId: id } : {},
+      _count: { _all: true },
+      _sum: { amount: true, latePaymentCharge: true },
+    });
+    return groups.map((row) => ({
+      marketId: row.marketId,
+      type: row.type,
+      isGap: row.isGap,
+      status: row.status,
+      count: row._count._all,
+      amount: Number(row._sum.amount || 0),
+      latePaymentCharge: Number(row._sum.latePaymentCharge || 0),
+    }));
   }
 }

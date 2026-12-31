@@ -65,6 +65,19 @@ type LoanLike = {
   maturityDate: Date | null;
 };
 
+/** One pass over the groupBy rows (filtering them per loan was O(loans × rows)). */
+function groupRows<T>(rows: T[], key: (row: T) => number | null) {
+  const map = new Map<number, T[]>();
+  for (const row of rows) {
+    const k = key(row);
+    if (k === null) continue;
+    const list = map.get(k);
+    if (list) list.push(row);
+    else map.set(k, [row]);
+  }
+  return map;
+}
+
 export async function loadLoanStats(prisma: PrismaService, loans: LoanLike[]) {
   const stats = new Map<number, LoanStats>();
   if (!loans.length) return stats;
@@ -76,8 +89,9 @@ export async function loadLoanStats(prisma: PrismaService, loans: LoanLike[]) {
     _sum: { amount: true, latePaymentCharge: true },
   });
   const today = dayNumber(todayKey());
+  const byLoan = groupRows(groups, (row) => row.loanAccountId);
   for (const loan of loans) {
-    const rows = groups.filter((row) => row.loanAccountId === loan.id);
+    const rows = byLoan.get(loan.id) || [];
     const pick = (isGap: boolean, status: string) => rows.filter((row) => row.isGap === isGap && row.status === status);
     const paid = pick(false, 'COMPLETED');
     const gaps = pick(true, 'COMPLETED');
@@ -123,8 +137,9 @@ export async function loadCustomerScores(prisma: PrismaService, shopOwnerIds: nu
     where: { type: 'RECEIVE', status: 'COMPLETED', shopOwnerId: { in: shopOwnerIds }, ...INCLUDE_IMPORTED },
     _count: { _all: true },
   });
+  const byOwner = groupRows(groups, (row) => row.shopOwnerId);
   for (const id of shopOwnerIds) {
-    const rows = groups.filter((row) => row.shopOwnerId === id);
+    const rows = byOwner.get(id) || [];
     const paid = rows.filter((row) => !row.isGap).reduce((sum, row) => sum + row._count._all, 0);
     const gap = rows.filter((row) => row.isGap).reduce((sum, row) => sum + row._count._all, 0);
     scores.set(id, repaymentScore(paid, gap));

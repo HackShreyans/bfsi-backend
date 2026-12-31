@@ -59,6 +59,11 @@ export class ReportsController {
     return this.reportsService.dailyCashFlowForUser({ branchId, managerId, date }, user);
   }
 
+  @Get('market-totals')
+  marketTotals(@CurrentUser() user: any, @Query('managerId') managerId?: string) {
+    return this.reportsService.marketTotalsForUser(Number(managerId) || undefined, user);
+  }
+
   @Get('manager-dashboard/:managerId')
   managerDashboard(@Param('managerId') managerId: string, @CurrentUser() user: any) {
     return this.reportsService.managerDashboardForUser(Number(managerId), user);

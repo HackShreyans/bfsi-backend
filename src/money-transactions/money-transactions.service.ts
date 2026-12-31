@@ -380,9 +380,11 @@ export class MoneyTransactionsService {
     if (['ADMIN', 'SUPER_ADMIN'].includes(String(role))) {
       const records = await this.list(filters);
       if (!records.length) return records;
-      const start = filters.startDate ? new Date(filters.startDate) : new Date(Math.min(...records.map((item) => item.entryDate.getTime())));
+      // reduce, not Math.min(...spread): spreading tens of thousands of rows overflows the stack.
+      const times = records.map((item) => item.entryDate.getTime());
+      const start = filters.startDate ? new Date(filters.startDate) : new Date(times.reduce((a, b) => Math.min(a, b)));
       start.setHours(0, 0, 0, 0);
-      const end = filters.endDate ? new Date(filters.endDate) : new Date(Math.max(...records.map((item) => item.entryDate.getTime())));
+      const end = filters.endDate ? new Date(filters.endDate) : new Date(times.reduce((a, b) => Math.max(a, b)));
       end.setHours(23, 59, 59, 999);
       const closes = await this.prisma.dayClose.findMany({
         where: {
@@ -394,11 +396,13 @@ export class MoneyTransactionsService {
         },
         select: { managerId: true, marketId: true, closeDate: true },
       });
-      return records.filter((record) => closes.some((close) =>
-        close.managerId === record.managerId &&
-        (!close.marketId || close.marketId === record.marketId) &&
-        businessDateKey(close.closeDate) === businessDateKey(record.entryDate),
-      ));
+      // Same match as before (manager + business date, and the close's market or a
+      // branch-wide close), as set lookups instead of records × closes comparisons.
+      const closed = new Set(closes.map((close) => `${close.managerId}|${close.marketId ?? '*'}|${businessDateKey(close.closeDate)}`));
+      return records.filter((record) => {
+        const day = businessDateKey(record.entryDate);
+        return closed.has(`${record.managerId}|*|${day}`) || closed.has(`${record.managerId}|${record.marketId}|${day}`);
+      });
     }
     if (role !== 'AGENT') return this.list(filters);
 
